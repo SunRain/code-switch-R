@@ -44,40 +44,6 @@
         </svg>
       </button>
       <button
-        v-if="showImportButton"
-        class="ghost-icon"
-        :data-tooltip="importButtonTooltip"
-        :disabled="importBusy"
-        @click="handleImportClick"
-      >
-        <svg viewBox="0 0 24 24" aria-hidden="true" :class="{ rotating: importBusy }">
-          <path
-            d="M12 4v9"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            fill="none"
-          />
-          <path
-            d="M8.5 10.5l3.5 3.5 3.5-3.5"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            fill="none"
-          />
-          <path
-            d="M5 19h14"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            fill="none"
-          />
-        </svg>
-      </button>
-      <button
         class="ghost-icon"
         :data-tooltip="t('components.main.controls.settings')"
         @click="goToSettings"
@@ -103,21 +69,6 @@
       </button>
     </div>
     <div class="contrib-page">
-      <!-- 首次使用提示横幅 -->
-      <div v-if="showFirstRunPrompt" class="first-run-banner">
-        <div class="banner-content">
-          <span class="banner-icon">💡</span>
-          <span class="banner-text">{{ t('components.main.firstRun.message') }}</span>
-        </div>
-        <div class="banner-actions">
-          <button class="banner-btn primary" @click="goToImportSettings">
-            {{ t('components.main.firstRun.goToSettings') }}
-          </button>
-          <button class="banner-btn" @click="dismissFirstRunPrompt">
-            {{ t('components.main.firstRun.dismiss') }}
-          </button>
-        </div>
-      </div>
       <section class="contrib-hero">
         <h1 v-if="showHomeTitle">{{ t('components.main.hero.title') }}</h1>
         <!-- <p class="lead">
@@ -560,7 +511,6 @@
                     type="text"
                     :placeholder="t('components.main.form.placeholders.name')"
                     required
-                    :disabled="Boolean(modalState.editingId)"
                   />
                 </label>
 
@@ -779,6 +729,39 @@
                     <span class="switch-text">
                       {{ modalState.form.enabled ? t('components.main.form.switch.on') : t('components.main.form.switch.off') }}
                     </span>
+                  </div>
+                </div>
+
+                <div class="form-field switch-field">
+                  <span>{{ t('components.main.form.labels.providerProxy') }}</span>
+                  <div class="switch-inline">
+                    <label class="mac-switch">
+                      <input type="checkbox" v-model="modalState.form.proxyEnabled" />
+                      <span></span>
+                    </label>
+                    <span class="switch-text">
+                      {{ modalState.form.proxyEnabled ? t('components.main.form.switch.on') : t('components.main.form.switch.off') }}
+                    </span>
+                  </div>
+                  <span class="field-hint">{{ t('components.main.form.hints.providerProxy') }}</span>
+                </div>
+
+                <div v-if="modalState.tabId !== 'others'" class="form-field">
+                  <button
+                    type="button"
+                    class="test-connectivity-btn"
+                    :disabled="testingConnectivity"
+                    @click="handleTestConnectivity"
+                  >
+                    <span v-if="testingConnectivity" class="btn-spinner"></span>
+                    {{ testingConnectivity ? t('components.main.form.actions.testing') : t('components.main.form.actions.testConnectivity') }}
+                  </button>
+                  <div
+                    v-if="connectivityTestResult"
+                    class="test-result"
+                    :class="connectivityTestResult.success ? 'success' : 'error'"
+                  >
+                    {{ connectivityTestResult.message }}
                   </div>
                 </div>
 
@@ -1032,7 +1015,7 @@ import ModelWhitelistEditor from '../common/ModelWhitelistEditor.vue'
 import ModelMappingEditor from '../common/ModelMappingEditor.vue'
 import CLIConfigEditor from '../common/CLIConfigEditor.vue'
 import CustomCliConfigEditor from '../common/CustomCliConfigEditor.vue'
-import { LoadProviders, SaveProviders, DuplicateProvider } from '../../../bindings/codeswitch/services/providerservice'
+import { LoadProviders, SaveProviders, DuplicateProvider, RenameProvider } from '../../../bindings/codeswitch/services/providerservice'
 import { GetProviders as GetGeminiProviders, UpdateProvider as UpdateGeminiProvider, AddProvider as AddGeminiProvider, DeleteProvider as DeleteGeminiProvider, ReorderProviders as ReorderGeminiProviders } from '../../../bindings/codeswitch/services/geminiservice'
 import { fetchProxyStatus, enableProxy, disableProxy } from '../../services/claudeSettings'
 import { fetchGeminiProxyStatus, enableGeminiProxy, disableGeminiProxy } from '../../services/geminiSettings'
@@ -1041,7 +1024,6 @@ import { fetchCurrentVersion } from '../../services/version'
 import { fetchAppSettings, type AppSettings } from '../../services/appSettings'
 import { getCurrentTheme, setTheme, type ThemeMode } from '../../utils/ThemeManager'
 import { useRouter } from 'vue-router'
-import { fetchConfigImportStatus, importFromCcSwitch, isFirstRun, markFirstRunDone, type ConfigImportStatus } from '../../services/configImport'
 import { showToast } from '../../utils/toast'
 import { extractErrorMessage } from '../../utils/error'
 import { getBlacklistStatus, manualUnblock, type BlacklistStatus } from '../../services/blacklist'
@@ -1083,7 +1065,7 @@ const resolvedTheme = computed(() => {
   return themeMode.value
 })
 const themeIcon = computed(() => (resolvedTheme.value === 'dark' ? 'moon' : 'sun'))
-const releasePageUrl = 'https://github.com/Rogers-F/code-switch-R/releases'
+const projectGithubUrl = 'https://github.com/maqibg/code-switch-R'
 const releaseApiUrl = 'https://api.github.com/repos/Rogers-F/code-switch-R/releases/latest'
 
 const heatmapContainerRef = ref<HTMLElement | null>(null)
@@ -1099,12 +1081,16 @@ const proxyStates = reactive<Record<ProviderTab, boolean>>({
   claude: false,
   codex: false,
   gemini: false,
+  deepseekcode: false,
+  reasonix: false,
   others: false,
 })
 const proxyBusy = reactive<Record<ProviderTab, boolean>>({
   claude: false,
   codex: false,
   gemini: false,
+  deepseekcode: false,
+  reasonix: false,
   others: false,
 })
 
@@ -1113,6 +1099,8 @@ const directAppliedIds = reactive<Record<ProviderTab, string | number | null>>({
   claude: null,
   codex: null,
   gemini: null,
+  deepseekcode: null,
+  reasonix: null,
   others: null,
 })
 
@@ -1127,6 +1115,10 @@ const refreshDirectAppliedStatus = async (tab: ProviderTab = activeTab.value) =>
       id = await Call.ByName('codeswitch/services.CodexSettingsService.GetDirectAppliedProviderID')
     } else if (tab === 'gemini') {
       id = await Call.ByName('codeswitch/services.GeminiService.GetDirectAppliedProviderID')
+    } else if (tab === 'deepseekcode') {
+      id = await Call.ByName('codeswitch/services.DeepSeekCodeSettingsService.GetDirectAppliedProviderID')
+    } else if (tab === 'reasonix') {
+      id = await Call.ByName('codeswitch/services.ReasonixSettingsService.GetDirectAppliedProviderID')
     }
     directAppliedIds[tab] = id
   } catch (error) {
@@ -1148,6 +1140,10 @@ const handleDirectApply = async (card: AutomationCard) => {
       if (index === -1 || !geminiProvidersCache.value[index]) return
       const realId = geminiProvidersCache.value[index].id
       await Call.ByName('codeswitch/services.GeminiService.ApplySingleProvider', realId)
+    } else if (tab === 'deepseekcode') {
+      await Call.ByName('codeswitch/services.DeepSeekCodeSettingsService.ApplySingleProvider', card.id)
+    } else if (tab === 'reasonix') {
+      await Call.ByName('codeswitch/services.ReasonixSettingsService.ApplySingleProvider', card.id)
     }
     await refreshDirectAppliedStatus(tab)
     showToast(t('components.main.directApply.success', { name: card.name }), 'success')
@@ -1173,18 +1169,24 @@ const providerStatsMap = reactive<Record<ProviderTab, Record<string, ProviderDai
   claude: {},
   codex: {},
   gemini: {},
+  deepseekcode: {},
+  reasonix: {},
   others: {},
 })
 const providerStatsLoading = reactive<Record<ProviderTab, boolean>>({
   claude: false,
   codex: false,
   gemini: false,
+  deepseekcode: false,
+  reasonix: false,
   others: false,
 })
 const providerStatsLoaded = reactive<Record<ProviderTab, boolean>>({
   claude: false,
   codex: false,
   gemini: false,
+  deepseekcode: false,
+  reasonix: false,
   others: false,
 })
 let providerStatsTimer: number | undefined
@@ -1192,9 +1194,6 @@ const showHeatmap = ref(true)
 const showHomeTitle = ref(true)
 const mcpIcon = lobeIcons['mcp'] ?? ''
 const appVersion = ref('')
-const importStatus = ref<ConfigImportStatus | null>(null)
-const importBusy = ref(false)
-const showFirstRunPrompt = ref(false)
 
 // 自定义 CLI 工具状态
 const customCliTools = ref<CustomCliTool[]>([])
@@ -1218,6 +1217,8 @@ const blacklistStatusMap = reactive<Record<ProviderTab, Record<string, Blacklist
   claude: {},
   codex: {},
   gemini: {},
+  deepseekcode: {},
+  reasonix: {},
   others: {},
 })
 let blacklistTimer: number | undefined
@@ -1227,6 +1228,8 @@ const connectivityResultsMap = reactive<Record<ProviderTab, Record<number, Conne
   claude: {},
   codex: {},
   gemini: {},
+  deepseekcode: {},
+  reasonix: {},
   others: {},
 })
 
@@ -1235,6 +1238,8 @@ const availabilityResultsMap = reactive<Record<ProviderTab, Record<number, Provi
   claude: {},
   codex: {},
   gemini: {},
+  deepseekcode: {},
+  reasonix: {},
   others: {},
 })
 
@@ -1254,26 +1259,6 @@ const lastUsedProviders = reactive<Record<string, LastUsedProvider | null>>({
 // 高亮闪烁的供应商名称
 const highlightedProvider = ref<string | null>(null)
 let highlightTimer: number | undefined
-
-const showImportButton = computed(() => {
-  const status = importStatus.value
-  if (!status) return false
-  return status.config_exists && (status.pending_providers || status.pending_mcp)
-})
-
-const importButtonTooltip = computed(() => {
-  if (!showImportButton.value) {
-    return t('components.main.controls.import')
-  }
-  const status = importStatus.value
-  if (!status) {
-    return t('components.main.controls.import')
-  }
-  return t('components.main.importConfig.tooltip', {
-    providers: status.pending_provider_count,
-    servers: status.pending_mcp_count,
-  })
-})
 
 const intensityClass = (value: number) => `gh-level-${value}`
 
@@ -1499,6 +1484,7 @@ interface GeminiProvider {
   category?: string
   partnerPromotionKey?: string
   enabled: boolean
+  proxyEnabled?: boolean
   level?: number // 优先级分组 (1-10, 默认 1)
   envConfig?: Record<string, string | undefined>
   settingsConfig?: Record<string, any>
@@ -1508,6 +1494,8 @@ const tabs = [
   { id: 'claude', label: 'Claude Code' },
   { id: 'codex', label: 'Codex' },
   { id: 'gemini', label: 'Gemini' },
+  { id: 'deepseekcode', label: 'DeepSeekCode' },
+  { id: 'reasonix', label: 'Reasonix' },
   { id: 'others', label: '其他' },
 ] as const
 type ProviderTab = (typeof tabs)[number]['id']
@@ -1517,6 +1505,8 @@ const cards = reactive<Record<ProviderTab, AutomationCard[]>>({
   claude: createAutomationCards(automationCardGroups.claude),
   codex: createAutomationCards(automationCardGroups.codex),
   gemini: [],
+  deepseekcode: [],
+  reasonix: [],
   others: [],
 })
 const draggingId = ref<number | null>(null)
@@ -1532,6 +1522,7 @@ const geminiToCard = (provider: GeminiProvider, index: number): AutomationCard =
   tint: 'rgba(251, 146, 60, 0.18)',
   accent: '#fb923c',
   enabled: provider.enabled,
+  proxyEnabled: !!provider.proxyEnabled,
   level: provider.level || 1,
   // 可用性监控配置（Gemini 暂不支持，使用默认值）
   availabilityMonitorEnabled: false,
@@ -1547,6 +1538,7 @@ const cardToGemini = (card: AutomationCard, original: GeminiProvider): GeminiPro
   apiKey: card.apiKey,
   websiteUrl: card.officialSite,
   enabled: card.enabled,
+  proxyEnabled: !!card.proxyEnabled,
   level: card.level || 1,
   // 注意：Gemini 不支持可用性监控配置，这些字段不会保存
 })
@@ -1557,6 +1549,7 @@ const serializeProviders = (providers: AutomationCard[]) =>
     // 确保可用性配置正确序列化
     availabilityMonitorEnabled: !!provider.availabilityMonitorEnabled,
     connectivityAutoBlacklist: !!provider.connectivityAutoBlacklist,
+    proxyEnabled: !!provider.proxyEnabled,
     availabilityConfig: provider.availabilityConfig
       ? {
           testModel: provider.availabilityConfig.testModel || '',
@@ -1615,6 +1608,7 @@ const persistProviders = async (tabId: ProviderTab): Promise<{ ok: boolean; erro
             apiKey: card.apiKey,
             websiteUrl: card.officialSite,
             enabled: card.enabled,
+            proxyEnabled: !!card.proxyEnabled,
           }
           await AddGeminiProvider(newProvider)
         }
@@ -1733,43 +1727,6 @@ const loadCustomCliProviders = async (toolId: string) => {
   }
 }
 
-const refreshImportStatus = async () => {
-  try {
-    importStatus.value = await fetchConfigImportStatus()
-  } catch (error) {
-    console.error('Failed to load cc-switch import status', error)
-    importStatus.value = null
-  }
-}
-
-// 检查是否首次使用，显示导入提示
-const checkFirstRun = async () => {
-  try {
-    const firstRun = await isFirstRun()
-    if (firstRun) {
-      showFirstRunPrompt.value = true
-    }
-  } catch (error) {
-    console.error('Failed to check first run', error)
-  }
-}
-
-// 关闭首次使用提示
-const dismissFirstRunPrompt = async () => {
-  showFirstRunPrompt.value = false
-  try {
-    await markFirstRunDone()
-  } catch (error) {
-    console.error('Failed to mark first run done', error)
-  }
-}
-
-// 打开设置页的导入功能
-const goToImportSettings = async () => {
-  await dismissFirstRunPrompt()
-  router.push('/settings')
-}
-
 const refreshProxyState = async (tab: ProviderTab) => {
   try {
     if (tab === 'others') {
@@ -1785,7 +1742,7 @@ const refreshProxyState = async (tab: ProviderTab) => {
       const status = await fetchGeminiProxyStatus()
       proxyStates[tab] = Boolean(status?.enabled)
     } else {
-      const status = await fetchProxyStatus(tab as 'claude' | 'codex')
+      const status = await fetchProxyStatus(tab as 'claude' | 'codex' | 'deepseekcode' | 'reasonix')
       proxyStates[tab] = Boolean(status?.enabled)
     }
   } catch (error) {
@@ -1820,9 +1777,9 @@ const onProxyToggle = async () => {
       }
     } else {
       if (nextState) {
-        await enableProxy(tab as 'claude' | 'codex')
+        await enableProxy(tab as 'claude' | 'codex' | 'deepseekcode' | 'reasonix')
       } else {
-        await disableProxy(tab as 'claude' | 'codex')
+        await disableProxy(tab as 'claude' | 'codex' | 'deepseekcode' | 'reasonix')
       }
     }
     proxyStates[tab] = nextState
@@ -1843,7 +1800,7 @@ const loadProviderStats = async (tab: ProviderTab) => {
   providerStatsLoading[tab] = true
   try {
     // Gemini 统计数据目前通过相同的日志接口，直接查询
-    const stats = await fetchProviderDailyStats(tab as 'claude' | 'codex' | 'gemini')
+    const stats = await fetchProviderDailyStats(tab as 'claude' | 'codex' | 'gemini' | 'deepseekcode' | 'reasonix')
     const mapped: Record<string, ProviderDailyStat> = {}
     ;(stats ?? []).forEach((stat) => {
       mapped[normalizeProviderKey(stat.provider)] = stat
@@ -2025,7 +1982,6 @@ const refreshAllData = async () => {
       ...providerTabIds.map((tab) => loadProviderStats(tab)),
       ...providerTabIds.map((tab) => loadBlacklistStatus(tab)), // 同步刷新黑名单状态
       loadAvailabilityResults(), // 同步刷新可用性监控状态（改用新服务）
-      refreshImportStatus()
     ])
   } catch (error) {
     console.error('Failed to refresh data', error)
@@ -2228,8 +2184,6 @@ onMounted(async () => {
   await Promise.all(providerTabIds.map((tab) => loadProviderStats(tab)))
   await loadAppSettings()
   await loadAppVersion()
-  await refreshImportStatus()
-  await checkFirstRun()  // 检查是否首次使用
   startProviderStatsTimer()
 
   // 加载初始黑名单状态
@@ -2327,6 +2281,8 @@ const connectivityTestModelOptions = computed(() => {
     claude: ['claude-haiku-4-5-20251001', 'claude-sonnet-4-5-20250929'],
     codex: ['gpt-5.1', 'gpt-5.1-codex'],
     gemini: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    deepseekcode: ['deepseek-chat', 'deepseek-reasoner'],
+    reasonix: ['deepseek-v4-flash', 'deepseek-v4-pro'],
   }
   return options[modalState.tabId] || options.claude
 })
@@ -2347,12 +2303,38 @@ const getDefaultEndpoint = (platform: string) => {
   const defaults: Record<string, string> = {
     claude: '/v1/messages',
     codex: '/responses',
+    deepseekcode: '/v1/messages',
+    reasonix: '/chat/completions',
   }
   return defaults[platform] || '/v1/chat/completions'
 }
 
 // 获取平台默认认证方式（默认 Bearer，与 v2.2.x 保持一致）
-const getDefaultAuthType = (_platform: string) => 'bearer'
+const getDefaultAuthType = (platform: string) => {
+  if (platform === 'claude' || platform === 'claude-code' || platform === 'deepseekcode') {
+    return 'x-api-key'
+  }
+  return 'bearer'
+}
+
+const getEffectiveConnectivityModel = (platform: string) => {
+  const explicitModel = (
+    modalState.form.availabilityConfig?.testModel ||
+    modalState.form.connectivityTestModel ||
+    ''
+  ).trim()
+  if (explicitModel) return explicitModel
+  if (platform === 'claude') return 'claude-haiku-4-5-20251001'
+  return connectivityTestModelOptions.value[0] || ''
+}
+
+const getEffectiveConnectivityEndpoint = (platform: string) => {
+  return (
+    modalState.form.availabilityConfig?.testEndpoint ||
+    modalState.form.connectivityTestEndpoint ||
+    getDefaultEndpoint(platform)
+  )
+}
 
 // 手动测试连通性
 const handleTestConnectivity = async () => {
@@ -2366,16 +2348,19 @@ const handleTestConnectivity = async () => {
       platform,
       modalState.form.apiUrl,
       modalState.form.apiKey,
-      modalState.form.connectivityTestModel || '',
-      modalState.form.connectivityTestEndpoint || getDefaultEndpoint(platform),
-      resolveEffectiveAuthType()
+      getEffectiveConnectivityModel(platform),
+      getEffectiveConnectivityEndpoint(platform),
+      resolveEffectiveAuthType(),
+      !!modalState.form.proxyEnabled
     )
 
     connectivityTestResult.value = {
       success: result.success,
-      message: result.success
-        ? t('components.main.form.connectivity.success', { latency: result.latencyMs })
-        : result.message || t('components.main.form.connectivity.failed')
+      message: result.message || (
+        result.success
+          ? t('components.main.form.connectivity.success', { latency: result.latencyMs })
+          : t('components.main.form.connectivity.failed')
+      )
     }
   } catch (error) {
     connectivityTestResult.value = {
@@ -2400,6 +2385,8 @@ const currentProxyLabel = computed(() => {
     return t('components.main.relayToggle.hostCodex')
   } else if (tab === 'gemini') {
     return t('components.main.relayToggle.hostGemini')
+  } else if (tab === 'reasonix') {
+    return t('components.main.relayToggle.hostReasonix')
   } else if (tab === 'others') {
     // 显示选中的工具名称
     const tool = customCliTools.value.find(t => t.id === selectedToolId.value)
@@ -2433,7 +2420,7 @@ const toggleTheme = () => {
 }
 
 const handleGithubClick = () => {
-  Browser.OpenURL(releasePageUrl).catch(() => {
+  Browser.OpenURL(projectGithubUrl).catch(() => {
     console.error('failed to open github')
   })
 }
@@ -2450,6 +2437,7 @@ type VendorForm = {
   officialSite: string
   icon: string
   enabled: boolean
+  proxyEnabled?: boolean
   supportedModels?: Record<string, boolean>
   modelMapping?: Record<string, string>
   level?: number
@@ -2495,6 +2483,7 @@ const defaultFormValues = (platform?: string): VendorForm => ({
   icon: defaultIconKey,
   level: 1,
   enabled: true,
+  proxyEnabled: false,
   supportedModels: {},
   modelMapping: {},
   cliConfig: {},
@@ -2609,6 +2598,7 @@ const openEditModal = (card: AutomationCard) => {
     icon: card.icon,
     level: card.level || 1,
     enabled: card.enabled,
+    proxyEnabled: !!card.proxyEnabled,
     supportedModels: card.supportedModels || {},
     modelMapping: card.modelMapping || {},
     cliConfig: card.cliConfig || {},
@@ -2679,16 +2669,41 @@ const submitModal = async (): Promise<boolean> => {
   }
 
   if (editingCard.value) {
+    // 若 name 发生变化,先走独立 RenameProvider RPC(后端事务改名 request_log/blacklist/health_check_history 并写 48h alias)。
+    // Gemini 不走此路径(它的 persistProviders 通过 delete+add 处理改名)。
+    if (name && name !== editingCard.value.name && modalState.tabId !== 'gemini') {
+      // others tab 需要 custom:{toolId} 格式，与 persistProviders 逻辑保持一致
+      let renameKind: string
+      if (modalState.tabId === 'others') {
+        if (!selectedToolId.value) {
+          showToast(t('components.main.customCli.selectToolFirst'), 'error')
+          return false
+        }
+        renameKind = getCustomProviderKind(selectedToolId.value)
+      } else {
+        renameKind = modalState.tabId
+      }
+      try {
+        await RenameProvider(renameKind, editingCard.value.id, name)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        showToast(msg || 'Rename failed', 'error')
+        return false
+      }
+    }
+
     // 仅当 level 变化时才重新排序，避免破坏同级拖拽顺序
     const prevLevel = normalizeLevel(editingCard.value.level)
     const nextLevel = normalizeLevel(modalState.form.level)
     Object.assign(editingCard.value, {
+      name: name || editingCard.value.name,
       apiUrl: apiUrl || editingCard.value.apiUrl,
       apiKey,
       officialSite,
       icon,
       level: nextLevel,
       enabled: modalState.form.enabled,
+      proxyEnabled: !!modalState.form.proxyEnabled,
       supportedModels: modalState.form.supportedModels || {},
       modelMapping: modalState.form.modelMapping || {},
       cliConfig: modalState.form.cliConfig || {},
@@ -2730,6 +2745,7 @@ const submitModal = async (): Promise<boolean> => {
       tint: 'rgba(15, 23, 42, 0.12)',
       level: normalizeLevel(modalState.form.level),
       enabled: modalState.form.enabled,
+      proxyEnabled: !!modalState.form.proxyEnabled,
       supportedModels: modalState.form.supportedModels || {},
       modelMapping: modalState.form.modelMapping || {},
       cliConfig: modalState.form.cliConfig || {},
@@ -2762,9 +2778,9 @@ const submitModal = async (): Promise<boolean> => {
     }
   }
 
-  // 保存 CLI 配置（仅支持 claude/codex/gemini 平台）
+  // 保存 CLI 配置
   const cliConfig = modalState.form.cliConfig
-  const supportedPlatforms: CLIPlatform[] = ['claude', 'codex', 'gemini']
+  const supportedPlatforms: CLIPlatform[] = ['claude', 'codex', 'gemini', 'deepseekcode', 'reasonix']
   if (cliConfig && Object.keys(cliConfig).length > 0 && supportedPlatforms.includes(modalState.tabId as CLIPlatform)) {
     try {
       await saveCLIConfig(modalState.tabId as CLIPlatform, cliConfig)
@@ -2811,6 +2827,8 @@ const submitAndApplyModal = async () => {
         const realId = geminiProvidersCache.value[index].id
         await Call.ByName('codeswitch/services.GeminiService.ApplySingleProvider', realId)
       }
+    } else if (tabId === 'reasonix') {
+      await Call.ByName('codeswitch/services.ReasonixSettingsService.ApplySingleProvider', editingId)
     }
     await refreshDirectAppliedStatus(tabId)
     showToast(t('components.main.directApply.success', { name: editingCard.name }), 'success')
@@ -2935,35 +2953,6 @@ const onTabChange = (idx: number) => {
     void refreshProxyState(nextTab as ProviderTab)
     void refreshDirectAppliedStatus(nextTab as ProviderTab)
     void loadProviderStats(nextTab as ProviderTab)
-  }
-}
-
-const handleImportClick = async () => {
-  if (importBusy.value) return
-  importBusy.value = true
-  try {
-    const result = await importFromCcSwitch()
-    importStatus.value = result?.status ?? null
-    const importedProviders = result?.imported_providers ?? 0
-    const importedMCP = result?.imported_mcp ?? 0
-    if (importedProviders > 0) {
-      await loadProvidersFromDisk()
-    }
-    if (importedProviders > 0 || importedMCP > 0) {
-      showToast(
-        t('components.main.importConfig.success', {
-          providers: importedProviders,
-          servers: importedMCP,
-        })
-      )
-    } else if (result?.status?.config_exists) {
-      showToast(t('components.main.importConfig.empty'))
-    }
-  } catch (error) {
-    console.error('Failed to import cc-switch config', error)
-    showToast(t('components.main.importConfig.error'), 'error')
-  } finally {
-    importBusy.value = false
   }
 }
 

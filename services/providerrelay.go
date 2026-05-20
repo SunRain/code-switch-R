@@ -13,12 +13,29 @@ import (
 	"sync"
 	"time"
 
+	modelpricing "codeswitch/resources/model-pricing"
+
 	"github.com/daodao97/xgo/xdb"
 	"github.com/daodao97/xgo/xrequest"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// warnedServiceTiers 去重容器:首次见到未知 service_tier 时告警,之后静默。
+var warnedServiceTiers sync.Map
+
+// warnUnknownTier 在首次遇到未知 service_tier 值时打印一次警告。
+// 同值的后续请求静默,不同未知 tier 分别告警一次。
+func warnUnknownTier(tier string) {
+	if tier == "" {
+		return
+	}
+	if _, loaded := warnedServiceTiers.LoadOrStore(tier, struct{}{}); loaded {
+		return
+	}
+	fmt.Printf("⚠️  unknown service_tier=%q,保留原值入库,按 default 档计费\n", tier)
+}
 
 // LastUsedProvider 最后使用的供应商信息
 // @author sm
@@ -262,7 +279,7 @@ func (prs *ProviderRelayService) Start() error {
 func (prs *ProviderRelayService) validateConfig() []string {
 	warnings := make([]string, 0)
 
-	for _, kind := range []string{"claude", "codex"} {
+	for _, kind := range []string{"claude", "codex", "deepseekcode", "reasonix"} {
 		providers, err := prs.providerService.LoadProviders(kind)
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("[%s] 加载配置失败: %v", kind, err))
@@ -332,10 +349,18 @@ func (prs *ProviderRelayService) registerRoutes(router gin.IRouter) {
 	router.POST("/gemini/v1beta/*any", prs.geminiProxyHandler("/v1beta"))
 	router.POST("/gemini/v1/*any", prs.geminiProxyHandler("/v1"))
 
+	// DeepSeekCode 端点 — 请求格式为标准 Anthropic Messages API
+	router.POST("/deepseekcode/v1/messages", prs.proxyHandler("deepseekcode", "/v1/messages"))
+	router.GET("/deepseekcode/v1/models", prs.modelsHandler("deepseekcode"))
+
+	// Reasonix 端点 — 请求格式为 OpenAI Chat Completions
+	router.POST("/reasonix/chat/completions", prs.proxyHandler("reasonix", "/chat/completions"))
+	router.GET("/reasonix/models", prs.modelsHandler("reasonix"))
+
 	// 自定义 CLI 工具端点（路由格式: /custom/:toolId/v1/messages）
 	// toolId 用于区分不同的 CLI 工具，对应 provider kind 为 "custom:{toolId}"
 	router.POST("/custom/:toolId/v1/messages", prs.customCliProxyHandler())
-	
+
 	// 自定义 CLI 工具的 /v1/models 端点
 	router.GET("/custom/:toolId/v1/models", prs.customModelsHandler())
 }
@@ -724,9 +749,9 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 			totalAttempts, lastProvider, errorMsg)
 
 		c.JSON(http.StatusBadGateway, gin.H{
-			"error":         fmt.Sprintf("所有 %d 个 provider 均失败，最后错误: %s", totalAttempts, errorMsg),
-			"last_provider": lastProvider,
-			"last_duration": fmt.Sprintf("%.2fs", lastDuration.Seconds()),
+			"error":          fmt.Sprintf("所有 %d 个 provider 均失败，最后错误: %s", totalAttempts, errorMsg),
+			"last_provider":  lastProvider,
+			"last_duration":  fmt.Sprintf("%.2fs", lastDuration.Seconds()),
 			"total_attempts": totalAttempts,
 		})
 	}
@@ -782,7 +807,17 @@ func (prs *ProviderRelayService) forwardRequest(
 	_ = convertInfo // 避免未使用警告
 
 	// 根据认证方式设置请求头（默认 Bearer，与 v2.2.x 保持一致）
+	// 先清除客户端携带的 x-api-key（避免 DeepSeekCode 等 CLI 的占位 key 干扰）
+	delete(headers, "x-api-key")
 	authType := strings.ToLower(strings.TrimSpace(provider.ConnectivityAuthType))
+	if authType == "" {
+		// 平台默认认证方式（与连通性测试保持一致）
+		if kind == "claude" || kind == "deepseekcode" {
+			authType = "x-api-key"
+		} else {
+			authType = "bearer"
+		}
+	}
 	switch authType {
 	case "x-api-key":
 		// 仅当用户显式选择 x-api-key 时使用（Anthropic 官方 API）
@@ -791,7 +826,7 @@ func (prs *ProviderRelayService) forwardRequest(
 		if upstreamProtocol == UpstreamProtocolAnthropic {
 			headers["anthropic-version"] = "2023-06-01"
 		}
-	case "", "bearer":
+	case "bearer":
 		// 默认使用 Bearer token（兼容所有第三方中转）
 		headers["Authorization"] = fmt.Sprintf("Bearer %s", provider.APIKey)
 	default:
@@ -827,6 +862,8 @@ func (prs *ProviderRelayService) forwardRequest(
 	start := time.Now()
 	defer func() {
 		requestLog.DurationSec = time.Since(start).Seconds()
+		// 若请求过程中发生 rename,把旧名兑换成新名再落库
+		requestLog.Provider = ResolveProviderAlias(requestLog.Platform, requestLog.Provider)
 
 		// 【修复】判空保护：避免队列未初始化时 panic
 		if GlobalDBQueueLogs == nil {
@@ -842,8 +879,9 @@ func (prs *ProviderRelayService) forwardRequest(
 			INSERT INTO request_log (
 				platform, model, provider, http_code,
 				input_tokens, output_tokens, cache_create_tokens, cache_read_tokens,
-				reasoning_tokens, is_stream, duration_sec
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				reasoning_tokens, is_stream, duration_sec,
+				ephemeral_5m_tokens, ephemeral_1h_tokens, service_tier
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`,
 			requestLog.Platform,
 			requestLog.Model,
@@ -856,6 +894,9 @@ func (prs *ProviderRelayService) forwardRequest(
 			requestLog.ReasoningTokens,
 			boolToInt(requestLog.IsStream),
 			requestLog.DurationSec,
+			requestLog.Ephemeral5mTokens,
+			requestLog.Ephemeral1hTokens,
+			requestLog.ServiceTier,
 		)
 
 		if err != nil {
@@ -868,6 +909,21 @@ func (prs *ProviderRelayService) forwardRequest(
 		SetQueryParams(query).
 		SetRetry(1, 500*time.Millisecond).
 		SetTimeout(32 * time.Hour) // 32小时超时，适配超大型项目分析
+	proxyConfig := ProxyConfig{}
+	var err error
+	if prs.appSettings != nil {
+		proxyConfig, err = prs.appSettings.GetProviderProxyConfig(provider.ProxyEnabled)
+		if err != nil {
+			return false, fmt.Errorf("读取代理配置失败: %w", err)
+		}
+	} else if provider.ProxyEnabled {
+		return false, fmt.Errorf("代理配置服务未初始化")
+	}
+	client, err := NewHTTPClientWithProxy(0, nil, proxyConfig)
+	if err != nil {
+		return false, fmt.Errorf("创建代理客户端失败: %w", err)
+	}
+	req = req.SetClient(client)
 
 	reqBody := bytes.NewReader(bodyBytes)
 	req = req.SetBody(reqBody)
@@ -880,6 +936,7 @@ func (prs *ProviderRelayService) forwardRequest(
 	}
 
 	if err != nil {
+		friendly := describeProxyTransportError(err, proxyConfig)
 		// resp 存在但 err != nil：可能是客户端中断，不计入失败
 		if resp != nil && requestLog.HttpCode == 0 {
 			fmt.Printf("[INFO] Provider %s 响应存在但状态码为0，判定为客户端中断\n", provider.Name)
@@ -891,7 +948,7 @@ func (prs *ProviderRelayService) forwardRequest(
 				return false, fmt.Errorf("upstream status %d: %s", resp.StatusCode(), upstreamBody)
 			}
 		}
-		return false, err
+		return false, fmt.Errorf("%s", friendly)
 	}
 
 	if resp == nil {
@@ -1051,6 +1108,12 @@ func ensureRequestLogColumn(db *sql.DB, column string, definition string) error 
 	return nil
 }
 
+func ensureRequestLogIndex(db *sql.DB, name string, definition string) error {
+	query := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON request_log (%s)", name, definition)
+	_, err := db.Exec(query)
+	return err
+}
+
 func ensureRequestLogTable() error {
 	db, err := xdb.DB("default")
 	if err != nil {
@@ -1073,6 +1136,16 @@ func ensureRequestLogTableWithDB(db *sql.DB) error {
 		reasoning_tokens INTEGER,
 		is_stream INTEGER DEFAULT 0,
 		duration_sec REAL DEFAULT 0,
+		input_cost REAL DEFAULT 0,
+		output_cost REAL DEFAULT 0,
+		reasoning_cost REAL DEFAULT 0,
+		cache_create_cost REAL DEFAULT 0,
+		cache_read_cost REAL DEFAULT 0,
+		ephemeral_5m_cost REAL DEFAULT 0,
+		ephemeral_1h_cost REAL DEFAULT 0,
+		total_cost REAL DEFAULT 0,
+		has_pricing INTEGER DEFAULT 0,
+		cost_calculated INTEGER DEFAULT 0,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	)`
 
@@ -1080,13 +1153,63 @@ func ensureRequestLogTableWithDB(db *sql.DB) error {
 		return err
 	}
 
-	if err := ensureRequestLogColumn(db, "created_at", "DATETIME DEFAULT CURRENT_TIMESTAMP"); err != nil {
+	// 历史新增列按声明顺序补齐,旧库也能顺利升级。新增列只需在末尾追加一行。
+	migrations := []struct {
+		column     string
+		definition string
+	}{
+		{"created_at", "DATETIME DEFAULT CURRENT_TIMESTAMP"},
+		{"is_stream", "INTEGER DEFAULT 0"},
+		{"duration_sec", "REAL DEFAULT 0"},
+		{"ephemeral_5m_tokens", "INTEGER DEFAULT 0"},
+		{"ephemeral_1h_tokens", "INTEGER DEFAULT 0"},
+		{"service_tier", "TEXT DEFAULT ''"},
+	}
+	for _, m := range migrations {
+		if err := ensureRequestLogColumn(db, m.column, m.definition); err != nil {
+			return err
+		}
+	}
+	if err := ensureRequestLogColumn(db, "input_cost", "REAL DEFAULT 0"); err != nil {
 		return err
 	}
-	if err := ensureRequestLogColumn(db, "is_stream", "INTEGER DEFAULT 0"); err != nil {
+	if err := ensureRequestLogColumn(db, "output_cost", "REAL DEFAULT 0"); err != nil {
 		return err
 	}
-	if err := ensureRequestLogColumn(db, "duration_sec", "REAL DEFAULT 0"); err != nil {
+	if err := ensureRequestLogColumn(db, "reasoning_cost", "REAL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "cache_create_cost", "REAL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "cache_read_cost", "REAL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "ephemeral_5m_cost", "REAL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "ephemeral_1h_cost", "REAL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "total_cost", "REAL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "has_pricing", "INTEGER DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "cost_calculated", "INTEGER DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogIndex(db, "idx_request_log_created_at", "created_at"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogIndex(db, "idx_request_log_platform_created_at", "platform, created_at"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogIndex(db, "idx_request_log_provider_created_at", "provider, created_at"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogIndex(db, "idx_request_log_model_created_at", "model, created_at"); err != nil {
 		return err
 	}
 
@@ -1124,6 +1247,8 @@ func ReqeustLogHook(c *gin.Context, kind string, usage *ReqeustLog) func(data []
 			parserFn = CodexParseTokenUsageFromResponse
 		case "gemini":
 			parserFn = GeminiParseTokenUsageFromResponse
+		case "reasonix":
+			parserFn = ReasonixParseTokenUsageFromResponse
 		}
 		parseEventPayload(payload, parserFn, usage)
 
@@ -1132,57 +1257,143 @@ func ReqeustLogHook(c *gin.Context, kind string, usage *ReqeustLog) func(data []
 }
 
 func parseEventPayload(payload string, parser func(string, *ReqeustLog), usage *ReqeustLog) {
-	lines := strings.Split(payload, "\n")
-	for _, line := range lines {
+	hasData := false
+	for _, line := range strings.Split(payload, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "data:") {
-			parser(strings.TrimPrefix(line, "data: "), usage)
+			hasData = true
+			// SSE 规范允许 "data:xxx" 和 "data: xxx",统一剥掉 "data:" 再 trim 空格
+			parser(strings.TrimSpace(strings.TrimPrefix(line, "data:")), usage)
+		}
+	}
+	// 非流式响应(无 data: 前缀)直接把 payload 当完整 JSON 喂给 parser
+	if !hasData {
+		if body := strings.TrimSpace(payload); body != "" {
+			parser(body, usage)
 		}
 	}
 }
 
 type ReqeustLog struct {
-	ID                int64   `json:"id"`
-	Platform          string  `json:"platform"` // claude、codex 或 gemini
-	Model             string  `json:"model"`
-	Provider          string  `json:"provider"` // provider name
-	HttpCode          int     `json:"http_code"`
-	InputTokens       int     `json:"input_tokens"`
-	OutputTokens      int     `json:"output_tokens"`
-	CacheCreateTokens int     `json:"cache_create_tokens"`
+	ID                int64  `json:"id"`
+	Platform          string `json:"platform"` // claude、codex 或 gemini
+	Model             string `json:"model"`
+	Provider          string `json:"provider"` // provider name
+	HttpCode          int    `json:"http_code"`
+	InputTokens       int    `json:"input_tokens"`
+	OutputTokens      int    `json:"output_tokens"`
+	CacheCreateTokens int    `json:"cache_create_tokens"`
+	// Ephemeral5mTokens/Ephemeral1hTokens 分别对应 cache_creation.ephemeral_5m/1h_input_tokens。
+	// 为 0 时按 CacheCreateTokens 全量当 5m 计费(旧数据兼容)。
+	Ephemeral5mTokens int     `json:"ephemeral_5m_tokens"`
+	Ephemeral1hTokens int     `json:"ephemeral_1h_tokens"`
 	CacheReadTokens   int     `json:"cache_read_tokens"`
 	ReasoningTokens   int     `json:"reasoning_tokens"`
 	IsStream          bool    `json:"is_stream"`
 	DurationSec       float64 `json:"duration_sec"`
 	CreatedAt         string  `json:"created_at"`
-	InputCost         float64 `json:"input_cost"`
-	OutputCost        float64 `json:"output_cost"`
-	ReasoningCost     float64 `json:"reasoning_cost"`
-	CacheCreateCost   float64 `json:"cache_create_cost"`
-	CacheReadCost     float64 `json:"cache_read_cost"`
-	Ephemeral5mCost   float64 `json:"ephemeral_5m_cost"`
-	Ephemeral1hCost   float64 `json:"ephemeral_1h_cost"`
-	TotalCost         float64 `json:"total_cost"`
-	HasPricing        bool    `json:"has_pricing"`
+	// ServiceTier 上游实际分配的档位(default/priority/flex 等),空=未区分。
+	ServiceTier     string  `json:"service_tier"`
+	InputCost       float64 `json:"input_cost"`
+	OutputCost      float64 `json:"output_cost"`
+	ReasoningCost   float64 `json:"reasoning_cost"`
+	CacheCreateCost float64 `json:"cache_create_cost"`
+	CacheReadCost   float64 `json:"cache_read_cost"`
+	Ephemeral5mCost float64 `json:"ephemeral_5m_cost"`
+	Ephemeral1hCost float64 `json:"ephemeral_1h_cost"`
+	TotalCost       float64 `json:"total_cost"`
+	HasPricing      bool    `json:"has_pricing"`
 }
 
 // claude code usage parser
+// 覆盖三种场景:
+//  1. SSE message_start.message.usage (input/cache 一次性)
+//  2. SSE message_delta.usage (output/cache cumulative,按事件累积上报同一请求的最终值)
+//  3. 非流式根级 usage (单次完整 snapshot)
+//
+// 对每个字段取 max,既兼容 message_delta 的累计语义,也兼容多事件重复出现的字段,避免重复计费。
+// 参考 https://docs.anthropic.com/en/api/messages-streaming
 func ClaudeCodeParseTokenUsageFromResponse(data string, usage *ReqeustLog) {
-	usage.InputTokens += int(gjson.Get(data, "message.usage.input_tokens").Int())
-	usage.OutputTokens += int(gjson.Get(data, "message.usage.output_tokens").Int())
-	usage.CacheCreateTokens += int(gjson.Get(data, "message.usage.cache_creation_input_tokens").Int())
-	usage.CacheReadTokens += int(gjson.Get(data, "message.usage.cache_read_input_tokens").Int())
-
-	usage.InputTokens += int(gjson.Get(data, "usage.input_tokens").Int())
-	usage.OutputTokens += int(gjson.Get(data, "usage.output_tokens").Int())
+	collectAnthropicUsage(data, "message.usage", usage)
+	collectAnthropicUsage(data, "usage", usage)
+	clampCacheEphemerals(usage)
 }
 
-// codex usage parser
+// collectAnthropicUsage 从指定前缀(message.usage 或 usage)提取 Anthropic 字段,取 max 避免 += 累计导致的翻倍。
+func collectAnthropicUsage(data, prefix string, usage *ReqeustLog) {
+	maxIntInto(&usage.InputTokens, int(gjson.Get(data, prefix+".input_tokens").Int()))
+	maxIntInto(&usage.OutputTokens, int(gjson.Get(data, prefix+".output_tokens").Int()))
+	maxIntInto(&usage.CacheCreateTokens, int(gjson.Get(data, prefix+".cache_creation_input_tokens").Int()))
+	maxIntInto(&usage.CacheReadTokens, int(gjson.Get(data, prefix+".cache_read_input_tokens").Int()))
+	maxIntInto(&usage.Ephemeral5mTokens, int(gjson.Get(data, prefix+".cache_creation.ephemeral_5m_input_tokens").Int()))
+	maxIntInto(&usage.Ephemeral1hTokens, int(gjson.Get(data, prefix+".cache_creation.ephemeral_1h_input_tokens").Int()))
+	if rawTier := gjson.Get(data, prefix+".service_tier").String(); strings.TrimSpace(rawTier) != "" {
+		usage.ServiceTier = string(modelpricing.NormalizeObservedServiceTier(rawTier, warnUnknownTier))
+	}
+}
+
+// maxIntInto 把 candidate 大于 *dst 时写回,用于流式 cumulative 字段合并。
+func maxIntInto(dst *int, candidate int) {
+	if candidate > *dst {
+		*dst = candidate
+	}
+}
+
+// codex usage parser(OpenAI Responses API)
 func CodexParseTokenUsageFromResponse(data string, usage *ReqeustLog) {
 	usage.InputTokens += int(gjson.Get(data, "response.usage.input_tokens").Int())
 	usage.OutputTokens += int(gjson.Get(data, "response.usage.output_tokens").Int())
 	usage.CacheReadTokens += int(gjson.Get(data, "response.usage.input_tokens_details.cached_tokens").Int())
 	usage.ReasoningTokens += int(gjson.Get(data, "response.usage.output_tokens_details.reasoning_tokens").Int())
+	// service_tier 可能在 response.service_tier 或 response.usage.service_tier,两路径都尝试
+	for _, path := range []string{"response.service_tier", "response.usage.service_tier"} {
+		if rawTier := gjson.Get(data, path).String(); strings.TrimSpace(rawTier) != "" {
+			usage.ServiceTier = string(modelpricing.NormalizeObservedServiceTier(rawTier, warnUnknownTier))
+			break
+		}
+	}
+}
+
+// reasonix usage parser(DeepSeek OpenAI-compatible Chat Completions API)
+func ReasonixParseTokenUsageFromResponse(data string, usage *ReqeustLog) {
+	maxIntInto(&usage.InputTokens, int(gjson.Get(data, "usage.prompt_tokens").Int()))
+	maxIntInto(&usage.OutputTokens, int(gjson.Get(data, "usage.completion_tokens").Int()))
+	maxIntInto(&usage.CacheReadTokens, int(gjson.Get(data, "usage.prompt_cache_hit_tokens").Int()))
+	maxIntInto(&usage.ReasoningTokens, int(gjson.Get(data, "usage.completion_tokens_details.reasoning_tokens").Int()))
+}
+
+// clampCacheEphemerals 兜底 Anthropic ephemeral 拆分的异常情况:
+// 若 5m+1h > total,打印一次警告并截断到 total(保留 5m 优先级,1h 截掉超出部分)。
+// 若 split 非零但 total 为 0,把 total 回填为 split 之和,避免 total 被漏传导致 create cost 计 0。
+func clampCacheEphemerals(usage *ReqeustLog) {
+	if usage == nil {
+		return
+	}
+	split := usage.Ephemeral5mTokens + usage.Ephemeral1hTokens
+	if split == 0 {
+		return
+	}
+	if usage.CacheCreateTokens == 0 {
+		usage.CacheCreateTokens = split
+		return
+	}
+	if split > usage.CacheCreateTokens {
+		fmt.Printf("⚠️  ephemeral split(%d)>total(%d),截断 1h=%d 到可用额度\n",
+			split, usage.CacheCreateTokens, usage.Ephemeral1hTokens)
+		overflow := split - usage.CacheCreateTokens
+		if usage.Ephemeral1hTokens >= overflow {
+			usage.Ephemeral1hTokens -= overflow
+			return
+		}
+		// 1h 截到 0 还不够,再从 5m 截剩余
+		remaining := overflow - usage.Ephemeral1hTokens
+		usage.Ephemeral1hTokens = 0
+		if usage.Ephemeral5mTokens >= remaining {
+			usage.Ephemeral5mTokens -= remaining
+		} else {
+			usage.Ephemeral5mTokens = 0
+		}
+	}
 }
 
 // gemini usage parser (流式响应专用)
@@ -1229,7 +1440,7 @@ func mergeGeminiUsageMetadata(usage gjson.Result, reqLog *ReqeustLog) {
 // 【修复】维护跨 chunk 缓冲，确保完整 SSE 事件解析
 // Gemini SSE 格式: "data: {json}\n\n" 或 "data: [DONE]\n\n"
 func streamGeminiResponseWithHook(body io.Reader, writer io.Writer, requestLog *ReqeustLog) error {
-	buf := make([]byte, 8192) // 增大缓冲区减少系统调用
+	buf := make([]byte, 8192)   // 增大缓冲区减少系统调用
 	var lineBuf strings.Builder // 跨 chunk 行缓冲
 
 	for {
@@ -1423,6 +1634,8 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 		// 保存日志的 defer
 		defer func() {
 			requestLog.DurationSec = time.Since(start).Seconds()
+			// 若请求过程中发生 rename,把旧名兑换成新名再落库
+			requestLog.Provider = ResolveProviderAlias(requestLog.Platform, requestLog.Provider)
 			if GlobalDBQueueLogs == nil {
 				return
 			}
@@ -1432,13 +1645,14 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 				INSERT INTO request_log (
 					platform, model, provider, http_code,
 					input_tokens, output_tokens, cache_create_tokens, cache_read_tokens,
-					reasoning_tokens, is_stream, duration_sec
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					reasoning_tokens, is_stream, duration_sec,
+						ephemeral_5m_tokens, ephemeral_1h_tokens, service_tier
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`,
 				requestLog.Platform, requestLog.Model, requestLog.Provider, requestLog.HttpCode,
 				requestLog.InputTokens, requestLog.OutputTokens, requestLog.CacheCreateTokens,
 				requestLog.CacheReadTokens, requestLog.ReasoningTokens,
-				boolToInt(requestLog.IsStream), requestLog.DurationSec,
+					requestLog.Ephemeral5mTokens, requestLog.Ephemeral1hTokens, requestLog.ServiceTier,
 			)
 		}()
 
@@ -1691,13 +1905,27 @@ func (prs *ProviderRelayService) forwardGeminiRequest(
 	}
 
 	// 发送请求
-	client := &http.Client{Timeout: 300 * time.Second}
+	proxyConfig := ProxyConfig{}
+	if provider.ProxyEnabled {
+		if prs.appSettings == nil {
+			return false, "代理配置服务未初始化", false
+		}
+		proxyConfig, err = prs.appSettings.GetProviderProxyConfig(true)
+		if err != nil {
+			return false, fmt.Sprintf("读取代理配置失败: %v", err), false
+		}
+	}
+	client, err := NewHTTPClientWithProxy(300*time.Second, nil, proxyConfig)
+	if err != nil {
+		return false, fmt.Sprintf("创建代理客户端失败: %v", err), false
+	}
 	resp, err := client.Do(req)
 	providerDuration := time.Since(providerStart).Seconds()
 
 	if err != nil {
+		friendly := describeProxyTransportError(err, proxyConfig)
 		fmt.Printf("[Gemini]   ✗ 失败: %s | 错误: %v | 耗时: %.2fs\n", provider.Name, err, providerDuration)
-		return false, fmt.Sprintf("请求失败: %v", err), false
+		return false, fmt.Sprintf("请求失败: %s", friendly), false
 	}
 	defer resp.Body.Close()
 
@@ -2221,11 +2449,19 @@ func (prs *ProviderRelayService) forwardModelsRequest(
 
 	// 根据认证方式设置请求头（默认 Bearer，与 v2.2.x 保持一致）
 	authType := strings.ToLower(strings.TrimSpace(selectedProvider.ConnectivityAuthType))
+	if authType == "" {
+		// 平台默认认证方式（与连通性测试保持一致）
+		if kind == "claude" || kind == "deepseekcode" {
+			authType = "x-api-key"
+		} else {
+			authType = "bearer"
+		}
+	}
 	switch authType {
 	case "x-api-key":
 		req.Header.Set("x-api-key", selectedProvider.APIKey)
 		req.Header.Set("anthropic-version", "2023-06-01")
-	case "", "bearer":
+	case "bearer":
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", selectedProvider.APIKey))
 	default:
 		headerName := strings.TrimSpace(selectedProvider.ConnectivityAuthType)
@@ -2241,12 +2477,29 @@ func (prs *ProviderRelayService) forwardModelsRequest(
 	}
 
 	// 发送请求
-	client := &http.Client{Timeout: 30 * time.Second}
+	proxyConfig := ProxyConfig{}
+	if selectedProvider.ProxyEnabled {
+		if prs.appSettings == nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "代理配置服务未初始化"})
+			return fmt.Errorf("proxy settings service not initialized")
+		}
+		proxyConfig, err = prs.appSettings.GetProviderProxyConfig(true)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("读取代理配置失败: %v", err)})
+			return fmt.Errorf("failed to load proxy config: %w", err)
+		}
+	}
+	client, err := NewHTTPClientWithProxy(30*time.Second, nil, proxyConfig)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("创建代理客户端失败: %v", err)})
+		return fmt.Errorf("failed to create proxy client: %w", err)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
+		friendly := describeProxyTransportError(err, proxyConfig)
 		fmt.Printf("[%s] ✗ 请求失败: %s | 错误: %v\n", logPrefix, selectedProvider.Name, err)
-		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("请求失败: %v", err)})
-		return fmt.Errorf("request failed: %w", err)
+		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("请求失败: %s", friendly)})
+		return fmt.Errorf("request failed: %s", friendly)
 	}
 	defer resp.Body.Close()
 

@@ -38,9 +38,21 @@
           <span>{{ t('components.logs.filters.platform') }}</span>
           <select v-model="filters.platform" class="mac-select">
             <option value="">{{ t('components.logs.filters.allPlatforms') }}</option>
-            <option value="claude">Claude</option>
+            <option value="claude">Claude Code</option>
             <option value="codex">Codex</option>
             <option value="gemini">Gemini</option>
+            <option value="deepseekcode">DeepSeekCode</option>
+            <option value="reasonix">Reasonix</option>
+          </select>
+        </label>
+        <label class="filter-field">
+          <span>{{ t('components.logs.filters.range') }}</span>
+          <select v-model="filters.range" class="mac-select">
+            <option value="today">{{ t('components.logs.ranges.today') }}</option>
+            <option value="7d">{{ t('components.logs.ranges.last7Days') }}</option>
+            <option value="30d">{{ t('components.logs.ranges.last30Days') }}</option>
+            <option value="month">{{ t('components.logs.ranges.thisMonth') }}</option>
+            <option value="all">{{ t('components.logs.ranges.allTime') }}</option>
           </select>
         </label>
         <label class="filter-field">
@@ -176,6 +188,7 @@
 import { computed, reactive, ref, onMounted, watch, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { formatBeijingDateTime, parseStoredUTCTimestamp } from '../../utils/beijingTime'
 import BaseButton from '../common/BaseButton.vue'
 import BaseModal from '../common/BaseModal.vue'
 import {
@@ -188,6 +201,7 @@ import {
   type LogStatsSeries,
   type LogPlatform,
   type ProviderDailyStat,
+  type StatsRange,
 } from '../../services/logs'
 import {
   Chart,
@@ -203,13 +217,17 @@ import { Line } from 'vue-chartjs'
 
 Chart.register(CategoryScale, LinearScale, PointElement, LineElement, Tooltip, Legend)
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const router = useRouter()
 
 const logs = ref<RequestLog[]>([])
 const stats = ref<LogStats | null>(null)
 const loading = ref(false)
-const filters = reactive<{ platform: LogPlatform | ''; provider: string }>({ platform: '', provider: '' })
+const filters = reactive<{ platform: LogPlatform | ''; provider: string; range: StatsRange }>({
+  platform: '',
+  provider: '',
+  range: 'today',
+})
 const page = ref(1)
 const PAGE_SIZE = 15
 const providerOptions = ref<string[]>([])
@@ -240,7 +258,7 @@ const openCostDetailModal = async () => {
   costDetailModal.data = []
 
   try {
-    const stats = await fetchProviderDailyStats(filters.platform)
+    const stats = await fetchProviderDailyStats(filters.platform, filters.range)
     // 按金额降序排序，过滤掉金额为 0 的
     costDetailModal.data = (stats ?? [])
       .filter(item => item.cost_total > 0)
@@ -277,25 +295,7 @@ const closeTokenDetailModal = () => {
 }
 
 const parseLogDate = (value?: string) => {
-  if (!value) return null
-  const normalize = value.replace(' ', 'T')
-  const attempts = [value, `${normalize}`, `${normalize}Z`]
-  for (const candidate of attempts) {
-    const parsed = new Date(candidate)
-    if (!Number.isNaN(parsed.getTime())) {
-      return parsed
-    }
-  }
-  const match = value.match(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) ([+-]\d{4}) UTC$/)
-  if (match) {
-    const [, day, time, zone] = match
-    const zoneFormatted = `${zone.slice(0, 3)}:${zone.slice(3)}`
-    const parsed = new Date(`${day}T${time}${zoneFormatted}`)
-    if (!Number.isNaN(parsed.getTime())) {
-      return parsed
-    }
-  }
-  return null
+  return parseStoredUTCTimestamp(value)
 }
 
 const chartData = computed(() => {
@@ -442,20 +442,6 @@ const stopCountdown = () => {
 
 const normalizeProviderName = (value: string) => value.trim()
 
-const syncProviderOptionsFromLogs = (items: RequestLog[]) => {
-  if (!items.length) return
-  const merged = new Set(providerOptions.value.map(normalizeProviderName).filter(Boolean))
-  for (const item of items) {
-    const name = normalizeProviderName(item.provider ?? '')
-    if (name) {
-      merged.add(name)
-    }
-  }
-  const next = Array.from(merged)
-  next.sort((a, b) => a.localeCompare(b))
-  providerOptions.value = next
-}
-
 const loadLogs = async () => {
   loading.value = true
   try {
@@ -463,6 +449,7 @@ const loadLogs = async () => {
       platform: filters.platform,
       provider: filters.provider,
       limit: 200,
+      range: filters.range === 'all' ? '' : filters.range,
     })
     logs.value = data ?? []
     page.value = Math.min(page.value, totalPages.value)
@@ -475,7 +462,7 @@ const loadLogs = async () => {
 
 const loadStats = async () => {
   try {
-    const data = await fetchLogStats(filters.platform)
+    const data = await fetchLogStats(filters.platform, filters.range)
     stats.value = data ?? null
   } catch (error) {
     console.error('failed to load log stats', error)
@@ -484,7 +471,6 @@ const loadStats = async () => {
 
 const loadDashboard = async () => {
   await Promise.all([loadLogs(), loadStats(), loadProviderOptions()])
-  syncProviderOptionsFromLogs(logs.value)
 }
 
 const pagedLogs = computed(() => {
@@ -528,9 +514,7 @@ const backToHome = () => {
 const padHour = (num: number) => num.toString().padStart(2, '0')
 
 const formatTime = (value?: string) => {
-  const date = parseLogDate(value)
-  if (!date) return value || '—'
-  return `${date.getFullYear()}-${padHour(date.getMonth() + 1)}-${padHour(date.getDate())} ${padHour(date.getHours())}:${padHour(date.getMinutes())}:${padHour(date.getSeconds())}`
+  return formatBeijingDateTime(value, locale.value === 'zh' ? 'zh' : 'en')
 }
 
 const formatStream = (value?: boolean | number) => {
@@ -614,15 +598,9 @@ const formatCurrency = (value?: number) => {
   return `$${value.toFixed(4)}`
 }
 
-const startOfTodayLocal = () => {
-  const now = new Date()
-  now.setHours(0, 0, 0, 0)
-  return now
-}
-
 const statsCards = computed(() => {
   const data = stats.value
-  const summaryDate = summaryDateLabel.value
+  const summaryLabel = rangeLabel.value
   const totalTokens =
     (data?.input_tokens ?? 0) + (data?.output_tokens ?? 0) + (data?.reasoning_tokens ?? 0)
   return [
@@ -648,17 +626,21 @@ const statsCards = computed(() => {
     {
       key: 'cost',
       label: t('components.logs.tokenLabels.cost'),
-      hint: summaryDate ? t('components.logs.summary.todayScope', { date: summaryDate }) : '',
+      hint: summaryLabel ? t('components.logs.summary.rangeScope', { range: summaryLabel }) : '',
       value: formatCurrency(data?.cost_total ?? 0),
     },
   ]
 })
 
-const summaryDateLabel = computed(() => {
-  const firstBucket = statsSeries.value.find((item) => item.day)
-  const parsed = parseLogDate(firstBucket?.day ?? '')
-  const date = parsed ?? startOfTodayLocal()
-  return `${date.getFullYear()}-${padHour(date.getMonth() + 1)}-${padHour(date.getDate())}`
+const rangeLabel = computed(() => {
+  const mapping: Record<StatsRange, string> = {
+    today: t('components.logs.ranges.today'),
+    '7d': t('components.logs.ranges.last7Days'),
+    '30d': t('components.logs.ranges.last30Days'),
+    month: t('components.logs.ranges.thisMonth'),
+    all: t('components.logs.ranges.allTime'),
+  }
+  return mapping[filters.range]
 })
 
 const loadProviderOptions = async () => {

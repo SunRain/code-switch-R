@@ -1021,7 +1021,7 @@ func (us *UpdateService) launchMacOSUpdater(pending *PendingApply) error {
 	}
 
 	// 从 exe 路径推断 .app 路径
-	// 例如: /Applications/CodeSwitch.app/Contents/MacOS/CodeSwitch
+	// 例如: /Applications/code-switch-R.app/Contents/MacOS/code-switch-R
 	appPath := exePath
 	if idx := strings.Index(exePath, ".app/"); idx != -1 {
 		appPath = exePath[:idx+4]
@@ -1340,22 +1340,19 @@ func (us *UpdateService) getPlatformKey() string {
 // getAssetName 获取资产文件名（用于 GitHub API fallback）
 // version 参数应为 GitHub Release 的 tag_name，如 "v2.6.23"
 func (us *UpdateService) getAssetName(version string) string {
-	// 去除版本号前缀 v
-	v := strings.TrimPrefix(version, "v")
-
 	switch {
 	case runtime.GOOS == "windows" && runtime.GOARCH == "amd64":
 		// P2: 使用 cachedPolicy 避免无锁调用 detectPolicyLocked()
 		if us.cachedPolicy == string(PolicyInstaller) {
-			return fmt.Sprintf("CodeSwitch-v%s-amd64-installer.exe", v)
+			return "codeSwitchR-amd64-installer.exe"
 		}
-		return fmt.Sprintf("CodeSwitch-v%s.exe", v)
+		return "codeSwitchR.exe"
 	case runtime.GOOS == "darwin" && runtime.GOARCH == "arm64":
-		return fmt.Sprintf("CodeSwitch-v%s-macos-arm64.zip", v)
+		return "codeSwitchR-macos-arm64.zip"
 	case runtime.GOOS == "darwin" && runtime.GOARCH == "amd64":
-		return fmt.Sprintf("CodeSwitch-v%s-macos-amd64.zip", v)
+		return "codeSwitchR-macos-amd64.zip"
 	case runtime.GOOS == "linux" && runtime.GOARCH == "amd64":
-		return fmt.Sprintf("CodeSwitch-v%s.AppImage", v)
+		return "codeSwitchR.AppImage"
 	default:
 		return ""
 	}
@@ -1472,11 +1469,7 @@ func isURLAllowed(url string) bool {
 
 // getUpdateDataDir 获取更新数据目录
 func getUpdateDataDir() string {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return filepath.Join(".", ".code-switch-update")
-	}
-	return filepath.Join(homeDir, ".code-switch", "update")
+	return filepath.Join(mustGetAppConfigDir(), "update")
 }
 
 // computeSHA256 计算文件 SHA256

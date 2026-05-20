@@ -443,6 +443,8 @@ const platformLabels: Record<CLIPlatform, string> = {
   claude: 'Claude Code',
   codex: 'Codex',
   gemini: 'Gemini',
+  deepseekcode: 'DeepSeekCode',
+  reasonix: 'Reasonix',
 }
 
 const platformLabel = computed(() => platformLabels[props.platform] || props.platform)
