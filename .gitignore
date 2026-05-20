@@ -5,3 +5,4 @@ frontend/dist
 bin
 CLAUDE.md
 .ace-tool/
+.spec-workflow/
