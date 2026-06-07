@@ -6,3 +6,5 @@ bin
 CLAUDE.md
 .ace-tool/
 .spec-workflow/
+build/
+.helloagents/
