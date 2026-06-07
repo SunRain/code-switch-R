@@ -62,7 +62,7 @@ type Provider struct {
 	AvailabilityConfig *AvailabilityConfig `json:"availabilityConfig,omitempty"`
 
 	// 认证方式 - bearer / x-api-key / 自定义 Header 名
-	// 空值时使用平台默认（claude: x-api-key, codex: bearer）
+	// 空值时使用平台默认（claude/codex/reasonix: bearer, deepseekcode: x-api-key）
 	ConnectivityAuthType string `json:"connectivityAuthType,omitempty"`
 
 	// 上游协议类型 - anthropic / openai_chat / auto
@@ -89,6 +89,15 @@ type Provider struct {
 
 type providerEnvelope struct {
 	Providers []Provider `json:"providers"`
+}
+
+func defaultConnectivityAuthType(platform string) string {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "deepseekcode", "deepseek_code", "deepseek-code":
+		return "x-api-key"
+	default:
+		return "bearer"
+	}
 }
 
 type ProviderService struct {
@@ -190,6 +199,10 @@ func (ps *ProviderService) saveProvidersLocked(kind string, providers []Provider
 
 	// 解析 platform(alias 校验需要)。失败时跳过 alias 校验(比如 gemini/unknown kind)
 	aliasPlatform, aliasErr := resolvePlatform(kind)
+	deletedProviders := []deletedProvider{}
+	if aliasErr == nil {
+		deletedProviders = diffDeletedProviders(existingProviders, providers)
+	}
 
 	// 验证每个 provider 的配置，并清除旧字段
 	validationErrors := make([]string, 0)
@@ -234,7 +247,14 @@ func (ps *ProviderService) saveProvidersLocked(kind string, providers []Provider
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+
+	if len(deletedProviders) == 0 {
+		return nil
+	}
+	return cleanupDeletedProvidersWithRollback(path, existingProviders, aliasPlatform, deletedProviders)
 }
 
 func (ps *ProviderService) LoadProviders(kind string) ([]Provider, error) {

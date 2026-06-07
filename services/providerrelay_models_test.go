@@ -11,6 +11,8 @@ import (
 
 // TestModelsHandler 测试 /v1/models 端点处理器
 func TestModelsHandler(t *testing.T) {
+	setupRenameTestEnv(t)
+
 	// 设置测试环境
 	gin.SetMode(gin.TestMode)
 
@@ -26,13 +28,13 @@ func TestModelsHandler(t *testing.T) {
 			t.Errorf("期望路径 /v1/models，收到 %s", r.URL.Path)
 		}
 
-		// 验证 Authorization 头
+		// 验证 Claude Code 默认使用 Bearer 认证。
 		authHeader := r.Header.Get("Authorization")
-		if authHeader == "" {
-			t.Error("缺少 Authorization 头")
-		}
 		if authHeader != "Bearer test-api-key" {
 			t.Errorf("Authorization 头不正确，期望 'Bearer test-api-key'，收到 '%s'", authHeader)
+		}
+		if apiKeyHeader := r.Header.Get("x-api-key"); apiKeyHeader != "" {
+			t.Errorf("默认 Bearer 认证不应发送 x-api-key 头，收到 '%s'", apiKeyHeader)
 		}
 
 		// 返回模拟的模型列表
@@ -123,8 +125,29 @@ func TestModelsHandler(t *testing.T) {
 	}
 }
 
+func TestDefaultConnectivityAuthType(t *testing.T) {
+	cases := []struct {
+		platform string
+		want     string
+	}{
+		{platform: "claude", want: "bearer"},
+		{platform: "claude-code", want: "bearer"},
+		{platform: "codex", want: "bearer"},
+		{platform: "reasonix", want: "bearer"},
+		{platform: "deepseekcode", want: "x-api-key"},
+	}
+
+	for _, tc := range cases {
+		if got := defaultConnectivityAuthType(tc.platform); got != tc.want {
+			t.Fatalf("%s 默认认证方式期望 %s，实际 %s", tc.platform, tc.want, got)
+		}
+	}
+}
+
 // TestCustomModelsHandler 测试自定义 CLI 工具的 /v1/models 端点
 func TestCustomModelsHandler(t *testing.T) {
+	setupRenameTestEnv(t)
+
 	// 设置测试环境
 	gin.SetMode(gin.TestMode)
 
@@ -231,6 +254,8 @@ func TestCustomModelsHandler(t *testing.T) {
 
 // TestModelsHandler_NoProviders 测试没有可用 provider 的情况
 func TestModelsHandler_NoProviders(t *testing.T) {
+	setupRenameTestEnv(t)
+
 	gin.SetMode(gin.TestMode)
 
 	// 创建空的 ProviderService
