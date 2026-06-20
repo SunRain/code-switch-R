@@ -683,7 +683,7 @@ func (hcs *HealthCheckService) getEffectiveModel(provider *Provider, platform st
 	case "codex":
 		return "gpt-4o-mini"
 	case "gemini":
-		return "gemini-1.5-flash"
+		return "gemini-3.1-flash"
 	case "deepseekcode":
 		return "deepseek-chat"
 	case "reasonix":

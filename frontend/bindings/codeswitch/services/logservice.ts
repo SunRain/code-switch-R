@@ -85,9 +85,21 @@ export function ProviderDailyStats(platform: string): $CancellablePromise<$model
     });
 }
 
+export function ProviderStatsByProviderAndRange(platform: string, provider: string, rangeKey: string): $CancellablePromise<$models.ProviderDailyStat[]> {
+    return $Call.ByID(4077439788, platform, provider, rangeKey).then(($result: any) => {
+        return $$createType12($result);
+    });
+}
+
 export function ProviderStatsByRange(platform: string, rangeKey: string): $CancellablePromise<$models.ProviderDailyStat[]> {
     return $Call.ByID(2222483668, platform, rangeKey).then(($result: any) => {
         return $$createType12($result);
+    });
+}
+
+export function StatsByProviderAndRange(platform: string, provider: string, rangeKey: string): $CancellablePromise<$models.LogStats> {
+    return $Call.ByID(751124359, platform, provider, rangeKey).then(($result: any) => {
+        return $$createType13($result);
     });
 }
 

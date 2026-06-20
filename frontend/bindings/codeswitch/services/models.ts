@@ -2413,7 +2413,7 @@ export class Provider {
 
     /**
      * 认证方式 - bearer / x-api-key / 自定义 Header 名
-     * 空值时使用平台默认（claude: x-api-key, codex: bearer）
+     * 空值时使用平台默认（claude/codex/reasonix: bearer, deepseekcode: x-api-key）
      */
     "connectivityAuthType"?: string;
 

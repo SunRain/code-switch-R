@@ -2280,7 +2280,7 @@ const connectivityTestModelOptions = computed(() => {
   const options: Record<string, string[]> = {
     claude: ['claude-haiku-4-5-20251001', 'claude-sonnet-4-5-20250929'],
     codex: ['gpt-5.1', 'gpt-5.1-codex'],
-    gemini: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    gemini: ['gemini-3.1-flash', 'gemini-3.1-pro'],
     deepseekcode: ['deepseek-chat', 'deepseek-reasoner'],
     reasonix: ['deepseek-v4-flash', 'deepseek-v4-pro'],
   }

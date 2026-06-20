@@ -49,6 +49,30 @@ func TestGeminiService_GetPresets(t *testing.T) {
 	if packyPreset.BaseURL == "" {
 		t.Error("PackyCode should have a BaseURL")
 	}
+	if packyPreset.Model != "gemini-3.1-pro-preview" {
+		t.Errorf("PackyCode model should default to gemini-3.1-pro-preview, got %q", packyPreset.Model)
+	}
+
+	if got := packyPreset.EnvConfig["GEMINI_MODEL"]; got != "gemini-3.1-pro-preview" {
+		t.Errorf("PackyCode GEMINI_MODEL should default to gemini-3.1-pro-preview, got %q", got)
+	}
+
+	// Check Custom preset default model
+	var customPreset *GeminiPreset
+	for _, p := range presets {
+		if p.Name == "自定义" {
+			customPreset = &p
+			break
+		}
+	}
+
+	if customPreset == nil {
+		t.Fatal("Custom preset should exist")
+	}
+
+	if got := customPreset.EnvConfig["GEMINI_MODEL"]; got != "gemini-3.1-pro-preview" {
+		t.Errorf("Custom GEMINI_MODEL should default to gemini-3.1-pro-preview, got %q", got)
+	}
 }
 
 func TestDetectGeminiAuthType(t *testing.T) {

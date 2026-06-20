@@ -6,5 +6,9 @@ bin
 CLAUDE.md
 .ace-tool/
 .spec-workflow/
-build/
 .helloagents/
+build/linux/appimage/CodeSwitch
+build/linux/appimage/code-switch-R
+build/linux/appimage/appicon.png
+build/linux/appimage/build/
+build/windows/nsis/MicrosoftEdgeWebview2Setup.exe
