@@ -1,12 +1,12 @@
 package services
 
 import (
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -31,6 +31,12 @@ type Provider struct {
 	Tint    string `json:"tint"`
 	Accent  string `json:"accent"`
 	Enabled bool   `json:"enabled"`
+	// 供应商分类：official / third_party / custom 等。
+	Category string `json:"category,omitempty"`
+	// 托管认证来源，例如 codex_oauth。为空时使用 APIKey。
+	AuthProvider string `json:"authProvider,omitempty"`
+	// 托管认证绑定账号 ID。为空时使用该认证来源的默认账号。
+	AuthAccountID string `json:"authAccountId,omitempty"`
 	// Claude API 格式（仅 Claude 供应商使用）
 	// - anthropic: 原生 Anthropic Messages API，直接透传
 	// - openai_chat: OpenAI Chat Completions，需要格式转换
@@ -66,6 +72,10 @@ type Provider struct {
 	// - block: 未命中映射时跳过该 Provider（默认）
 	// - passthrough: 未命中映射时按原模型名转发给该 Provider
 	ModelMappingMissPolicy string `json:"modelMappingMissPolicy,omitempty"`
+
+	// 模型映射未命中时允许透传的请求模型规则。
+	// 仅在 Claude 模型路由开启且 miss policy=passthrough 时参与路由。
+	ModelPassthroughPatterns []string `json:"modelPassthroughPatterns,omitempty"`
 
 	// 请求体强制覆盖字段 - 仅在命中当前 Provider 转发时生效
 	// 同名字段会覆盖，不存在的字段会新增；嵌套对象按层级递归写入
@@ -135,6 +145,12 @@ type providerEnvelope struct {
 	Providers []Provider `json:"providers"`
 }
 
+type providerRename struct {
+	ProviderID string
+	OldName    string
+	NewName    string
+}
+
 const (
 	ModelMappingMissPolicyBlock       = "block"
 	ModelMappingMissPolicyPassthrough = "passthrough"
@@ -159,7 +175,8 @@ func cloneJSONLikeMap(value map[string]interface{}) map[string]interface{} {
 }
 
 type ProviderService struct {
-	mu sync.Mutex
+	mu                 sync.Mutex
+	claudeModelRouting *ClaudeModelRoutingService
 
 	pricingCacheMu sync.RWMutex
 	pricingCache   map[string]providerModelPricingCacheEntry
@@ -216,6 +233,15 @@ func (ps *ProviderService) BindModelPricingService(modelPricing *ModelPricingSer
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	ps.modelPricing = modelPricing
+}
+
+func (ps *ProviderService) BindClaudeModelRoutingService(routing *ClaudeModelRoutingService) {
+	if ps == nil {
+		return
+	}
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.claudeModelRouting = routing
 }
 
 func (ps *ProviderService) Start() error { return nil }
@@ -359,10 +385,7 @@ func (ps *ProviderService) saveProvidersLocked(kind string, providers []Provider
 	if err != nil {
 		return err
 	}
-	originalFileData, originalFileExists, err := snapshotProviderFile(path)
-	if err != nil {
-		return err
-	}
+	providers = filterPersistentProviders(kind, providers)
 
 	// 加载现有配置，用于检查 name 是否被修改
 	// 使用原样读取，避免触发迁移导致死锁
@@ -370,14 +393,10 @@ func (ps *ProviderService) saveProvidersLocked(kind string, providers []Provider
 	if err != nil {
 		return err
 	}
+	existingProviders = filterPersistentProviders(kind, existingProviders)
 	nameByID := make(map[int64]string, len(existingProviders))
 	for _, p := range existingProviders {
 		nameByID[p.ID] = p.Name
-	}
-	type providerRename struct {
-		ProviderID string
-		OldName    string
-		NewName    string
 	}
 	renames := make([]providerRename, 0)
 
@@ -395,7 +414,8 @@ func (ps *ProviderService) saveProvidersLocked(kind string, providers []Provider
 		}
 
 		// 验证模型配置
-		if errs := p.ValidateConfiguration(); len(errs) > 0 {
+		p.ModelPassthroughPatterns = normalizeModelPassthroughPatterns(p.ModelPassthroughPatterns)
+		if errs := p.validateConfigurationForKind(kind); len(errs) > 0 {
 			for _, errMsg := range errs {
 				validationErrors = append(validationErrors, fmt.Sprintf("[%s] %s", p.Name, errMsg))
 			}
@@ -415,50 +435,103 @@ func (ps *ProviderService) saveProvidersLocked(kind string, providers []Provider
 		return err
 	}
 
-	var renameTx *sql.Tx
-	if len(renames) > 0 {
-		db, err := xdb.DB("default")
-		if err != nil {
-			return fmt.Errorf("获取数据库连接失败: %w", err)
-		}
-		tx, beginErr := db.Begin()
-		if beginErr != nil {
-			return beginErr
-		}
-		renameTx = tx
-		for _, rename := range renames {
-			if err := syncProviderIdentityRenameTx(renameTx, kind, rename.ProviderID, rename.OldName, rename.NewName); err != nil {
-				_ = renameTx.Rollback()
-				return fmt.Errorf("同步供应商改名关联数据失败 (kind=%s,id=%s,%q->%q): %w",
-					kind, rename.ProviderID, rename.OldName, rename.NewName, err)
-			}
-		}
-	}
-
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		if renameTx != nil {
-			_ = renameTx.Rollback()
-		}
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		if renameTx != nil {
-			_ = renameTx.Rollback()
-		}
 		return err
 	}
-	if renameTx != nil {
-		if err := renameTx.Commit(); err != nil {
-			restoreErr := restoreProviderFile(path, originalFileExists, originalFileData)
-			if restoreErr != nil {
-				return fmt.Errorf("提交供应商改名事务失败: %w；且回滚配置文件失败: %v", err, restoreErr)
-			}
-			return fmt.Errorf("提交供应商改名事务失败: %w", err)
-		}
+	if len(renames) > 0 {
+		syncProviderIdentityRenamesBestEffort(kind, renames)
+	}
+	if strings.EqualFold(strings.TrimSpace(kind), "claude") && ps.claudeModelRouting != nil {
+		previousSnapshot := append([]Provider(nil), existingProviders...)
+		nextSnapshot := append([]Provider(nil), providers...)
+		ps.claudeModelRouting.HandleProvidersChanged(previousSnapshot, nextSnapshot)
 	}
 
 	return nil
+}
+
+func syncProviderIdentityRenamesBestEffort(kind string, renames []providerRename) {
+	db, err := xdb.DB("default")
+	if err != nil {
+		log.Printf("[ProviderService] 跳过供应商改名关联数据同步: %v", err)
+		return
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		log.Printf("[ProviderService] 启动供应商改名关联数据同步事务失败: %v", err)
+		return
+	}
+
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	synced := false
+	for _, rename := range renames {
+		hasAssociatedData, err := providerRenameHasAssociatedDataWithExec(tx, kind, rename.ProviderID, rename.OldName, rename.NewName)
+		if err != nil {
+			log.Printf("[ProviderService] 检查供应商改名关联数据失败 (kind=%s,id=%s,%q->%q): %v",
+				kind, rename.ProviderID, rename.OldName, rename.NewName, err)
+			continue
+		}
+		if !hasAssociatedData {
+			continue
+		}
+
+		if err := syncProviderIdentityRenameTx(tx, kind, rename.ProviderID, rename.OldName, rename.NewName); err != nil {
+			log.Printf("[ProviderService] 同步供应商改名关联数据失败 (kind=%s,id=%s,%q->%q): %v",
+				kind, rename.ProviderID, rename.OldName, rename.NewName, err)
+			return
+		}
+		synced = true
+	}
+
+	if !synced {
+		_ = tx.Rollback()
+		committed = true
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("[ProviderService] 提交供应商改名关联数据同步事务失败: %v", err)
+		return
+	}
+	committed = true
+}
+
+func filterPersistentProviders(kind string, providers []Provider) []Provider {
+	if kind != "codex" {
+		return providers
+	}
+	filtered := make([]Provider, 0, len(providers))
+	for _, provider := range providers {
+		if isCodexOfficialProviderCard(provider) {
+			continue
+		}
+		filtered = append(filtered, provider)
+	}
+	return filtered
+}
+
+func filterRuntimeProviders(kind string, providers []Provider) []Provider {
+	if kind != "codex" {
+		return providers
+	}
+	filtered := make([]Provider, 0, len(providers))
+	for _, provider := range providers {
+		if isCodexOfficialProviderCard(provider) {
+			continue
+		}
+		filtered = append(filtered, provider)
+	}
+	return filtered
 }
 
 func (ps *ProviderService) LoadProviders(kind string) ([]Provider, error) {
@@ -486,6 +559,7 @@ func (ps *ProviderService) LoadProviders(kind string) ([]Provider, error) {
 
 	// 执行字段迁移：将旧字段值迁移到新字段
 	migrated := false
+	envelope.Providers, migrated = ensureBuiltInProviders(kind, envelope.Providers, migrated)
 	for i := range envelope.Providers {
 		if envelope.Providers[i].migrateFromLegacy() {
 			migrated = true
@@ -538,6 +612,7 @@ func (ps *ProviderService) loadProvidersNoLock(kind string) ([]Provider, error) 
 
 	// 执行字段迁移（但不保存，避免在持锁时再次加锁）
 	migrated := false
+	envelope.Providers, migrated = ensureBuiltInProviders(kind, envelope.Providers, migrated)
 	for i := range envelope.Providers {
 		if envelope.Providers[i].migrateFromLegacy() {
 			migrated = true
@@ -553,6 +628,42 @@ func (ps *ProviderService) loadProvidersNoLock(kind string) ([]Provider, error) 
 	}
 
 	return envelope.Providers, nil
+}
+
+func ensureBuiltInProviders(kind string, providers []Provider, migrated bool) ([]Provider, bool) {
+	if kind != "codex" {
+		return providers, migrated
+	}
+	return filterPersistentProviders(kind, providers), migrated
+}
+
+func hasCodexOfficialProvider(providers []Provider) bool {
+	for _, provider := range providers {
+		if isCodexOfficialProviderCard(provider) {
+			return true
+		}
+	}
+	return false
+}
+
+func codexOfficialProviderCard() Provider {
+	return Provider{
+		ID:       200,
+		Name:     "Codex 官方登录",
+		Site:     "https://chatgpt.com/codex",
+		Icon:     "openai",
+		Tint:     "rgba(16, 185, 129, 0.16)",
+		Accent:   "#10b981",
+		Enabled:  true,
+		Category: "official",
+	}
+}
+
+func isCodexOfficialProviderCard(provider Provider) bool {
+	if provider.ID != 200 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(provider.Category), "official") || strings.EqualFold(strings.TrimSpace(provider.Name), "Codex 官方登录")
 }
 
 // migrateFromLegacy 将旧连通性字段迁移到新可用性字段
@@ -642,6 +753,8 @@ func (ps *ProviderService) DuplicateProvider(kind string, sourceID int64) (*Prov
 		Accent:                 source.Accent,
 		Enabled:                false, // 默认禁用，避免与源供应商冲突
 		APIFormat:              source.APIFormat,
+		AuthProvider:           source.AuthProvider,
+		AuthAccountID:          source.AuthAccountID,
 		Level:                  source.Level,
 		APIEndpoint:            source.APIEndpoint, // 复制端点配置
 		ModelMappingMissPolicy: normalizeModelMappingMissPolicy(source.ModelMappingMissPolicy),
@@ -676,6 +789,9 @@ func (ps *ProviderService) DuplicateProvider(kind string, sourceID int64) (*Prov
 		for k, v := range source.ModelMapping {
 			cloned.ModelMapping[k] = v
 		}
+	}
+	if source.ModelPassthroughPatterns != nil {
+		cloned.ModelPassthroughPatterns = append([]string(nil), source.ModelPassthroughPatterns...)
 	}
 
 	if source.RequestBodyOverrides != nil {
@@ -778,27 +894,62 @@ func (p *Provider) IsResolvedModelSupported(requestedModel, effectiveModel strin
 	return p.IsNativeModelSupported(effectiveModel)
 }
 
+func (p *Provider) isClaudeRoutedModelSupported(requestedModel, effectiveModel string) bool {
+	// Claude 显式映射代表用户确认，映射命中后不再校验最终模型白名单。
+	if mappedModel, matched := p.resolveModelMapping(strings.TrimSpace(requestedModel)); matched && strings.TrimSpace(mappedModel) != "" {
+		return true
+	}
+	return p.IsResolvedModelSupported(requestedModel, effectiveModel)
+}
+
 // GetEffectiveModel 获取实际应该使用的模型名
 // 如果存在映射（精确或通配符），返回映射后的模型名；否则返回原模型名
 func (p *Provider) GetEffectiveModel(requestedModel string) string {
-	if p.ModelMapping == nil || len(p.ModelMapping) == 0 {
-		return requestedModel
+	if mappedModel, matched := p.resolveModelMapping(requestedModel); matched {
+		return mappedModel
+	}
+	return requestedModel
+}
+
+func (p *Provider) resolveModelMapping(requestedModel string) (string, bool) {
+	if p == nil || len(p.ModelMapping) == 0 {
+		return requestedModel, false
 	}
 
 	// 优先查找精确映射
 	if mappedModel, exists := p.ModelMapping[requestedModel]; exists {
-		return mappedModel
+		return mappedModel, true
 	}
 
 	// 查找通配符映射
-	for pattern, replacement := range p.ModelMapping {
-		if matchWildcard(pattern, requestedModel) {
-			return applyWildcardMapping(pattern, replacement, requestedModel)
-		}
+	type wildcardMapping struct {
+		pattern     string
+		replacement string
+		literalSize int
 	}
-
-	// 无映射，返回原模型名
-	return requestedModel
+	matches := make([]wildcardMapping, 0)
+	for pattern, replacement := range p.ModelMapping {
+		if strings.Count(pattern, "*") != 1 || strings.Count(replacement, "*") > 1 || !matchWildcard(pattern, requestedModel) {
+			continue
+		}
+		matches = append(matches, wildcardMapping{
+			pattern:     pattern,
+			replacement: replacement,
+			literalSize: len(strings.ReplaceAll(pattern, "*", "")),
+		})
+	}
+	if len(matches) == 0 {
+		// 无映射，返回原模型名
+		return requestedModel, false
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].literalSize != matches[j].literalSize {
+			return matches[i].literalSize > matches[j].literalSize
+		}
+		return matches[i].pattern < matches[j].pattern
+	})
+	selected := matches[0]
+	return applyWildcardMapping(selected.pattern, selected.replacement, requestedModel), true
 }
 
 func normalizeModelMappingMissPolicy(policy string) string {
@@ -816,21 +967,8 @@ func (p *Provider) shouldPassthroughModelMappingMiss() bool {
 }
 
 func (p *Provider) hasModelMappingForModel(modelName string) bool {
-	if p.ModelMapping == nil || len(p.ModelMapping) == 0 {
-		return false
-	}
-
-	if _, exists := p.ModelMapping[modelName]; exists {
-		return true
-	}
-
-	for pattern := range p.ModelMapping {
-		if matchWildcard(pattern, modelName) {
-			return true
-		}
-	}
-
-	return false
+	_, matched := p.resolveModelMapping(modelName)
+	return matched
 }
 
 // GetEffectiveEndpoint 获取有效的 API 端点
@@ -858,11 +996,19 @@ func (p *Provider) GetEffectiveEndpoint(defaultEndpoint string) string {
 // ValidateConfiguration 验证 provider 的模型配置
 // 返回验证错误列表（空则表示验证通过）
 func (p *Provider) ValidateConfiguration() []string {
+	return p.validateConfiguration(true)
+}
+
+func (p *Provider) validateConfigurationForKind(kind string) []string {
+	return p.validateConfiguration(!strings.EqualFold(strings.TrimSpace(kind), "claude"))
+}
+
+func (p *Provider) validateConfiguration(validateMappingTargets bool) []string {
 	errors := make([]string, 0)
 
 	// 规则 1：ModelMapping 的 value 必须在 SupportedModels 中
 	// 仅当两者都有实际内容时才校验（空 map 不触发校验）
-	if len(p.ModelMapping) > 0 && len(p.SupportedModels) > 0 {
+	if validateMappingTargets && len(p.ModelMapping) > 0 && len(p.SupportedModels) > 0 {
 		for externalModel, internalModel := range p.ModelMapping {
 			// 检查是否为通配符映射
 			if strings.Contains(internalModel, "*") {
@@ -951,4 +1097,196 @@ func applyWildcardMapping(pattern, replacement, input string) string {
 
 	// 替换 replacement 中的 *
 	return strings.Replace(replacement, "*", wildcardPart, 1)
+}
+
+// EnsureCodexOAuthProvider 确保 ChatGPT Codex OAuth 登录后有一个可管理的 provider。
+func (ps *ProviderService) EnsureCodexOAuthProvider(accountID string, login string) (*Provider, error) {
+	if ps == nil {
+		return nil, fmt.Errorf("provider service 未初始化")
+	}
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return nil, fmt.Errorf("accountID 不能为空")
+	}
+
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	providers, err := ps.loadProvidersNoLock("codex")
+	if err != nil {
+		return nil, err
+	}
+	providers = filterPersistentProviders("codex", providers)
+
+	for i := range providers {
+		if !isCodexOAuthProvider(providers[i]) {
+			continue
+		}
+		if strings.TrimSpace(providers[i].AuthAccountID) != "" && strings.TrimSpace(providers[i].AuthAccountID) != accountID {
+			continue
+		}
+		normalizeCodexOAuthProvider(&providers[i], accountID, login)
+		providers[i].Enabled = false
+		if err := ps.saveProvidersLocked("codex", providers); err != nil {
+			return nil, err
+		}
+		provider := providers[i]
+		return &provider, nil
+	}
+
+	maxID := codexOAuthDefaultProviderID - 1
+	for _, provider := range providers {
+		if provider.ID > maxID {
+			maxID = provider.ID
+		}
+	}
+	provider := Provider{
+		ID:            maxID + 1,
+		Name:          codexOAuthProviderDisplayName(login),
+		APIURL:        codexOAuthBackendAPIBaseURL,
+		APIKey:        "",
+		Site:          "https://chatgpt.com/codex",
+		Icon:          "openai",
+		Tint:          "rgba(16, 185, 129, 0.16)",
+		Accent:        "#10b981",
+		Enabled:       false,
+		Category:      "official",
+		AuthProvider:  CodexOAuthProviderName,
+		AuthAccountID: accountID,
+		Level:         1,
+	}
+	providers = append(providers, provider)
+	if err := ps.saveProvidersLocked("codex", providers); err != nil {
+		return nil, err
+	}
+	return &provider, nil
+}
+
+// SelectCodexOAuthProvider 将指定 ChatGPT 账号对应的 OAuth provider 设为唯一启用项。
+func (ps *ProviderService) SelectCodexOAuthProvider(accountID string, login string) (*Provider, error) {
+	if ps == nil {
+		return nil, fmt.Errorf("provider service 未初始化")
+	}
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return nil, fmt.Errorf("accountID 不能为空")
+	}
+
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	providers, err := ps.loadProvidersNoLock("codex")
+	if err != nil {
+		return nil, err
+	}
+	providers = filterPersistentProviders("codex", providers)
+
+	selectedIndex := -1
+	maxID := codexOAuthDefaultProviderID - 1
+	for i := range providers {
+		if providers[i].ID > maxID {
+			maxID = providers[i].ID
+		}
+		if !isCodexOAuthProvider(providers[i]) {
+			continue
+		}
+		boundAccountID := strings.TrimSpace(providers[i].AuthAccountID)
+		if boundAccountID == accountID {
+			if selectedIndex >= 0 {
+				providers[selectedIndex].Enabled = false
+			}
+			selectedIndex = i
+			continue
+		}
+		if boundAccountID == "" && selectedIndex == -1 {
+			selectedIndex = i
+			continue
+		}
+		providers[i].Enabled = false
+	}
+
+	if selectedIndex >= 0 {
+		normalizeCodexOAuthProvider(&providers[selectedIndex], accountID, login)
+		providers[selectedIndex].Enabled = true
+		if err := ps.saveProvidersLocked("codex", providers); err != nil {
+			return nil, err
+		}
+		provider := providers[selectedIndex]
+		return &provider, nil
+	}
+
+	provider := Provider{
+		ID:            maxID + 1,
+		Name:          codexOAuthProviderDisplayName(login),
+		APIURL:        codexOAuthBackendAPIBaseURL,
+		APIKey:        "",
+		Site:          "https://chatgpt.com/codex",
+		Icon:          "openai",
+		Tint:          "rgba(16, 185, 129, 0.16)",
+		Accent:        "#10b981",
+		Enabled:       true,
+		Category:      "official",
+		AuthProvider:  CodexOAuthProviderName,
+		AuthAccountID: accountID,
+		Level:         1,
+	}
+	providers = append(providers, provider)
+	if err := ps.saveProvidersLocked("codex", providers); err != nil {
+		return nil, err
+	}
+	return &provider, nil
+}
+
+// DisableCodexOAuthProviders 禁用已失效账号绑定的 Codex OAuth provider。
+func (ps *ProviderService) DisableCodexOAuthProviders(accountID string) error {
+	if ps == nil {
+		return nil
+	}
+	accountID = strings.TrimSpace(accountID)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	providers, err := ps.loadProvidersNoLock("codex")
+	if err != nil {
+		return err
+	}
+	changed := false
+	for i := range providers {
+		if !isCodexOAuthProvider(providers[i]) {
+			continue
+		}
+		if accountID != "" && strings.TrimSpace(providers[i].AuthAccountID) != accountID {
+			continue
+		}
+		if providers[i].Enabled {
+			providers[i].Enabled = false
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return ps.saveProvidersLocked("codex", providers)
+}
+
+func normalizeCodexOAuthProvider(provider *Provider, accountID string, login string) {
+	provider.AuthAccountID = accountID
+	provider.AuthProvider = CodexOAuthProviderName
+	provider.APIURL = codexOAuthBackendAPIBaseURL
+	provider.APIKey = ""
+	provider.Site = "https://chatgpt.com/codex"
+	if strings.TrimSpace(provider.Name) == "" {
+		provider.Name = codexOAuthProviderDisplayName(login)
+	}
+	if strings.TrimSpace(provider.Icon) == "" {
+		provider.Icon = "openai"
+	}
+	if strings.TrimSpace(provider.Tint) == "" {
+		provider.Tint = "rgba(16, 185, 129, 0.16)"
+	}
+	if strings.TrimSpace(provider.Accent) == "" {
+		provider.Accent = "#10b981"
+	}
+	if provider.Level <= 0 {
+		provider.Level = 1
+	}
 }

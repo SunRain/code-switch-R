@@ -69,6 +69,7 @@
     "prompts": "提示词",
     "mcp": "MCP",
     "skill": "技能",
+    "auth": "认证",
     "gemini": "Gemini",
     "availability": "可用性",
     "speedtest": "测速",
@@ -134,6 +135,16 @@
       "failed": "最近一次检测失败，建议尽快排查上游链路。",
       "disabled": "该节点当前未参与自动健康检测。"
     },
+    "logStatus": {
+      "operational": "稳定",
+      "degraded": "少量错误",
+      "failed": "错误偏高"
+    },
+    "logStatusDescription": {
+      "operational": "错误占比处于稳定范围。",
+      "degraded": "错误占比轻微升高。",
+      "failed": "错误占比偏高，建议排查上游链路。"
+    },
     "history": {
       "title": "近 90 天可用性",
       "logTitle": "近 {range} 日志可用性",
@@ -145,7 +156,10 @@
       "noData": "暂无历史采样",
       "tooltip": {
         "status": "状态",
-        "latency": "延迟"
+        "latency": "延迟",
+        "errorRate": "错误率",
+        "failedRequests": "失败请求",
+        "slowRequests": "慢请求"
       }
     },
     "card": {
@@ -310,7 +324,7 @@
       "modelMapping": {
         "label": "模型映射",
         "description": "配置 CLI 别名到供应商 API 模型的转换规则",
-        "tooltip": "将 CLI 请求的模型名映射到供应商实际支持的模型名。支持通配符展开和未命中策略",
+        "tooltip": "Claude 按模型路由开启时，命中映射后不校验供应商模型列表；上游不支持时返回原始错误",
         "ruleCount": "已配置 {count} 条规则",
         "empty": "暂无模型映射规则",
         "keyPlaceholder": "CLI 模型（如 claude-*）",
@@ -341,6 +355,13 @@
           "passthrough": "原样放过",
           "blockHint": "未命中的模型会跳过这个供应商。",
           "passthroughHint": "未命中的模型会按原名称继续转发给这个供应商。"
+        },
+        "passthroughRules": {
+          "label": "放过规则",
+          "count": "{count} 条",
+          "placeholder": "如 glm-* 或 *glm*",
+          "add": "添加",
+          "remove": "删除规则"
         },
         "examples": {
           "title": "示例：",
@@ -641,9 +662,9 @@
         "tokens": "Tokens",
         "cost": "花费",
         "successRate": "成功率",
-        "performanceHint": "口径：仅统计今日流式有效样本；首 = 首 Token 平均耗时（样本 {ttftSamples}），速 = 总输出 Tokens ÷ 总生成时长（样本 {tpsSamples}，过滤 < {minWindowMs}ms 生成窗口）。",
+        "performanceHint": "口径：跨天取最近 5 条成功流式请求；首 = 首 Token 平均耗时（样本 {ttftSamples}），速 = 单条输出 Tokens ÷ 总耗时后取平均（样本 {tpsSamples}）。",
         "loading": "刷新中...",
-        "noData": "今日暂无数据",
+        "noData": "暂无数据",
         "hostedLive": "托管",
         "currentRouted": "当前",
         "defaultRouted": "默认",
@@ -806,6 +827,9 @@
           "providerQuotaQueryUserId": "User ID",
           "providerQuotaQueryTokenPlanProvider": "Token Plan 供应商",
           "providerQuotaQueryCode": "查询脚本",
+          "providerQuotaQueryPresetEditor": "编辑预设",
+          "providerQuotaQueryPresetName": "预设名称",
+          "providerQuotaQueryDefaultPreset": "默认",
           "providerQuotaQueryManualOnly": "仅手动刷新",
           "providerKey": "Provider ID",
           "opencodeNpm": "AI SDK 包名",
@@ -845,6 +869,7 @@
           "providerQuotaQueryTimeout": "10",
           "providerQuotaQueryAutoInterval": "5",
           "providerQuotaQueryCode": "返回 request / extractor",
+          "providerQuotaQueryPresetName": "自定义预设",
           "providerKey": "例如：deepseek、my-openai-compatible",
           "opencodeOptionKey": "timeout",
           "opencodeOptionValue": "600000",
@@ -900,6 +925,8 @@
           "providerQuotaQueryAccessTokenHint": "用于 NewAPI 请求头里的 Bearer Token。",
           "providerQuotaQueryUserIdHint": "部分 NewAPI 面板要求额外带上用户 ID 请求头。",
           "providerQuotaQueryCodeHint": "脚本需要返回包含 request 和 extractor 的对象，extractor 可以返回单对象或对象数组。",
+          "providerQuotaQueryPresetEditor": "保存后会成为当前模版的全局脚本预设；当前脚本不会自动更新。",
+          "providerQuotaQueryNoPresets": "暂无自定义预设，点击“新增预设”开始保存。",
           "providerQuotaQueryAutoInterval": "填 0 表示只在手动刷新或重置时查询，不自动轮询。",
           "providerQuotaQueryTimeout": "超时时间会限制在 2 - 30 秒，别往天上填。",
           "providerQuotaQueryAutoEvery": "自动 {minutes} 分钟",
@@ -987,6 +1014,13 @@
           "testing": "测试中...",
           "providerQuotaQueryConfigure": "配置查询",
           "providerQuotaQueryLoadPreset": "载入预设",
+          "providerQuotaQueryEditPreset": "编辑预设",
+          "providerQuotaQueryAddPreset": "新增预设",
+          "providerQuotaQueryDeletePreset": "删除",
+          "providerQuotaQueryDeletingPreset": "删除中...",
+          "providerQuotaQuerySetDefaultPreset": "设为默认",
+          "providerQuotaQuerySettingDefaultPreset": "设置中...",
+          "providerQuotaQuerySavingPreset": "保存中...",
           "providerQuotaQueryTest": "测试查询",
           "providerQuotaQueryTesting": "测试中...",
           "addOpenCodeOption": "添加选项",
@@ -1011,6 +1045,8 @@
         },
         "confirmDeleteTitle": "删除供应商",
         "confirmDeleteMessage": "确认删除 {name} 吗？操作不可撤销",
+        "confirmProviderQuotaQueryPresetDiscard": "当前预设有未保存修改，确定要放弃吗？",
+        "confirmProviderQuotaQueryPresetDelete": "确认删除当前预设吗？操作不可撤销。",
         "errors": {
           "invalidUrl": "请输入合法的 API 地址",
           "requestBodyOverridesInvalid": "请求体强制字段 JSON 解析失败：{error}",
@@ -1027,13 +1063,18 @@
           "providerKeyDuplicate": "该 Provider ID 已存在于当前列表或 live opencode.json 中",
           "providerKeyStatusLoading": "正在加载 Provider ID 状态，请稍后再保存",
           "providerKeyStatusFailed": "检查 live Provider ID 失败：{error}",
+          "providerQuotaQueryPresetInvalid": "预设脚本校验失败",
+          "providerQuotaQueryPresetNameRequired": "请填写预设名称",
           "opencodeModelsRequired": "请至少添加一个 OpenCode 模型配置"
         },
-        "saveFailed": "保存供应商配置失败",
+        "saveFailed": "保存供应商配置失败：{error}",
         "toast": {
           "providerQuotaQueryTestSuccess": "额度查询成功：",
           "providerQuotaQueryTestFailed": "额度查询失败",
           "providerQuotaQueryPresetLoaded": "已经载入当前模版预设",
+          "providerQuotaQueryPresetSaved": "预设已保存",
+          "providerQuotaQueryPresetDeleted": "预设已删除",
+          "providerQuotaQueryPresetDefaultSet": "已设为默认预设",
           "providerQuotaQueryScriptRequired": "脚本模版启用时，查询脚本不能为空，不然保存进去就是定时自爆。",
           "providerQuotaQueryNewApiCredentialsRequired": "NewApi 模版启用时，得把 Base URL、Access Token 和 User ID 填完整。",
           "providerQuotaQueryProviderCredentialsRequired": "当前模版启用时，至少要能拿到可用的 Base URL 和 API Key，不然这配置保存了也得炸。",
@@ -1513,6 +1554,33 @@
         "switchNotifyHint": "供应商切换或拉黑时发送系统通知",
         "roundRobin": "同 Level 轮询",
         "roundRobinHint": "启用后同 Level 的供应商轮流处理请求，关闭则始终从第一个开始",
+        "claudeModelRouting": "按模型路由",
+        "claudeModelRoutingHint": "按请求模型选择兼容的 Claude 供应商",
+        "claudeModelAggregation": "聚合 Claude 模型",
+        "claudeModelAggregationHint": "合并已启用供应商的可路由模型",
+        "claudeModelMetadataStrategy": "元数据策略",
+        "claudeModelMetadataAggressive": "激进",
+        "claudeModelMetadataConservative": "保守",
+        "claudeModelRefresh": "刷新模型",
+        "claudeModelRefreshIdle": "尚未刷新",
+        "claudeModelRefreshing": "模型刷新中",
+        "claudeModelRefreshStatus": "{time} · 成功 {success}，失败 {failure}",
+        "claudeModelRefreshResult": "模型刷新完成：成功 {success}，失败 {failure}",
+        "claudeModelRefreshFailed": "模型刷新失败：{error}",
+        "codexAuthSection": "Codex 官方能力",
+        "preserveCodexOfficialAuthOnSwitch": "保留官方登录",
+        "preserveCodexOfficialAuthOnSwitchHint": "使用第三方 API 时保留官方插件、手机远程和会话历史。",
+        "unifyCodexSessionHistory": "统一会话历史",
+        "unifyCodexSessionHistoryHint": "官方与第三方会话显示在同一历史列表。",
+        "unifyCodexHistoryEnableTitle": "开启统一历史",
+        "unifyCodexHistoryEnableMessage": "官方订阅将以 code-switch-r 供应商标识运行，现有官方会话可一并迁入。",
+        "unifyCodexHistoryMigrateExisting": "迁入现有官方会话",
+        "unifyCodexHistoryDisableTitle": "关闭统一历史",
+        "unifyCodexHistoryDisableMessage": "关闭后会恢复新的 Codex 配置；可按备份还原已迁入的官方会话。",
+        "unifyCodexHistoryRestoreBackup": "按备份还原迁入的官方会话",
+        "unifyCodexHistoryRestoreCompleted": "会话已还原",
+        "unifyCodexHistoryRestoreSkipped": "没有可还原备份",
+        "unifyCodexHistoryRestoreFailed": "会话还原失败",
         "captureRequestLogPayload": "记录请求/响应内容",
         "captureRequestLogPayloadHint": "默认关闭。启用后可在日志页查看请求体和返回体。",
         "sanitizeRequestLogPayload": "记录时脱敏",
@@ -1787,6 +1855,45 @@
         "nothingToImport": "没有需要导入的配置（可能已全部导入）",
         "failed": "导入失败",
         "fileNotFound": "配置文件不存在，请检查路径是否正确"
+      },
+      "codexOAuth": {
+        "title": "ChatGPT(Codex OAuth) 认证",
+        "loggedIn": "已登录",
+        "notLoggedIn": "未登录",
+        "login": "登录",
+        "logout": "退出",
+        "userCode": "验证码",
+        "openVerify": "打开验证页",
+        "copyVerify": "复制链接",
+        "pasteCallback": "粘贴完成",
+        "waiting": "等待授权完成…",
+        "defaultAccount": "默认",
+        "setDefault": "设为默认",
+        "remove": "移除",
+        "hint": "登录后会自动创建 Codex OAuth 供应商。",
+        "loginSuccess": "Codex OAuth 登录成功",
+        "loginFailed": "Codex OAuth 登录失败：{error}",
+        "openVerifyFailed": "无法打开验证页",
+        "copyVerifySuccess": "验证链接已复制",
+        "copyVerifyFailed": "无法复制验证链接",
+        "callbackURLMissing": "请先复制认证后的 URL",
+        "callbackURLInvalid": "认证后的 URL 无效",
+        "callbackURLReadFailed": "无法读取剪贴板"
+      }
+    },
+    "auth": {
+      "hero": {
+        "eyebrow": "认证中心",
+        "badge": "托管登录",
+        "title": "认证",
+        "lead": "管理 Codex 官方登录状态，让第三方 API 与官方能力各自保持可控。"
+      },
+      "actions": {
+        "back": "返回首页"
+      },
+      "codex": {
+        "title": "Codex",
+        "description": "使用 ChatGPT(Codex OAuth) 登录后，可保留官方插件、手机远程等 Codex 能力。"
       }
     },
     "mcp": {

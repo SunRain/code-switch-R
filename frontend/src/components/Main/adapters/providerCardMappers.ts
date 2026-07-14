@@ -59,10 +59,13 @@ export type PersistedProvider = PersistedProviderModel & {
   anthropicCacheTTL?: unknown | null
   providerConcurrencyLimit?: number
   modelMappingMissPolicy?: ModelMappingMissPolicy
+  modelPassthroughPatterns?: string[]
   opencodeNpm?: string
   opencodeSettingsConfig?: Record<string, any>
   apiKeyUrl?: string
   category?: string
+  authProvider?: string
+  authAccountId?: string
   partnerPromotionKey?: string
   liveConfigManaged?: boolean
   isInConfig?: boolean
@@ -247,6 +250,7 @@ export const providerToCard = (
   supportedModels: cloneCardValue(provider.supportedModels || {}),
   modelMapping: cloneCardValue(provider.modelMapping || {}),
   modelMappingMissPolicy: normalizeModelMappingMissPolicy(provider.modelMappingMissPolicy),
+  modelPassthroughPatterns: cloneCardValue(provider.modelPassthroughPatterns || []),
   requestBodyOverrides: cloneCardValue(provider.requestBodyOverrides || {}),
   level: provider.level || 1,
   providerConcurrencyLimit: normalizeProviderConcurrencyLimit(provider.providerConcurrencyLimit),
@@ -254,6 +258,8 @@ export const providerToCard = (
   opencodeNpm: provider.opencodeNpm || '',
   opencodeSettingsConfig: cloneCardValue(provider.opencodeSettingsConfig || {}),
   category: provider.category || '',
+  authProvider: provider.authProvider || '',
+  authAccountId: provider.authAccountId || '',
   partnerPromotionKey: provider.partnerPromotionKey || '',
   cliConfig: cloneCardValue(provider.cliConfig || {}),
   availabilityMonitorEnabled: !!provider.availabilityMonitorEnabled,
@@ -501,6 +507,8 @@ export const serializeProviders = (
       opencodeSettingsConfig: cloneCardValue(provider.opencodeSettingsConfig || {}),
       apiKeyUrl: provider.apiKeyUrl || '',
       category: provider.category || '',
+      authProvider: provider.authProvider || '',
+      authAccountId: provider.authAccountId || '',
       partnerPromotionKey: provider.partnerPromotionKey || '',
       liveConfigManaged: provider.liveConfigManaged,
       isInConfig: provider.isInConfig,

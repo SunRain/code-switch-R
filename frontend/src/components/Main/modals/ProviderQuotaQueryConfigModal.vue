@@ -2,248 +2,256 @@
   <InlineModal
     :open="open"
     :title="t('components.main.form.labels.providerQuotaQueryConfig')"
-    :body-scrollable="true"
+    :body-scrollable="false"
+    panel-class="provider-quota-query-config-modal-shell"
     :panel-width="'min(960px, 94vw)'"
     @close="$emit('close')"
   >
     <form class="provider-quota-query-config-modal" @submit.prevent="handleSave">
-      <section class="provider-quota-query-config-modal__section">
-        <div class="provider-quota-query-config-modal__switch-row">
-          <div class="provider-quota-query-config-modal__heading-block">
-            <p class="provider-quota-query-config-modal__title">
-              {{ t('components.main.form.labels.providerQuotaQueryEnabled') }}
-            </p>
-            <p class="provider-quota-query-config-modal__hint">
-              {{ draft.enabled
-                ? t('components.main.form.hints.providerQuotaQueryEnabled')
-                : t('components.main.form.hints.providerQuotaQueryDisabled') }}
-            </p>
+      <div class="provider-quota-query-config-modal__content">
+        <section class="provider-quota-query-config-modal__section">
+          <div class="provider-quota-query-config-modal__switch-row">
+            <div class="provider-quota-query-config-modal__heading-block">
+              <p class="provider-quota-query-config-modal__title">
+                {{ t('components.main.form.labels.providerQuotaQueryEnabled') }}
+              </p>
+              <p class="provider-quota-query-config-modal__hint">
+                {{ draft.enabled
+                  ? t('components.main.form.hints.providerQuotaQueryEnabled')
+                  : t('components.main.form.hints.providerQuotaQueryDisabled') }}
+              </p>
+            </div>
+            <label class="mac-switch">
+              <input v-model="draft.enabled" type="checkbox" />
+              <span></span>
+            </label>
           </div>
-          <label class="mac-switch">
-            <input v-model="draft.enabled" type="checkbox" />
-            <span></span>
-          </label>
-        </div>
-      </section>
+        </section>
 
-      <section class="provider-quota-query-config-modal__section">
-        <div class="provider-quota-query-config-modal__section-header">
-          <div>
-            <p class="provider-quota-query-config-modal__title">
-              {{ t('components.main.form.labels.providerQuotaQueryTemplate') }}
-            </p>
-            <p class="provider-quota-query-config-modal__hint">
-              {{ t('components.main.form.hints.providerQuotaQueryTemplateHint') }}
-            </p>
+        <section class="provider-quota-query-config-modal__section">
+          <div class="provider-quota-query-config-modal__section-header">
+            <div>
+              <p class="provider-quota-query-config-modal__title">
+                {{ t('components.main.form.labels.providerQuotaQueryTemplate') }}
+              </p>
+              <p class="provider-quota-query-config-modal__hint">
+                {{ t('components.main.form.hints.providerQuotaQueryTemplateHint') }}
+              </p>
+            </div>
           </div>
-        </div>
 
-        <div class="provider-quota-query-config-modal__template-grid">
-          <button
-            v-for="option in templateOptions"
-            :key="option.value"
-            type="button"
+          <div class="provider-quota-query-config-modal__template-grid">
+            <button
+              v-for="option in templateOptions"
+              :key="option.value"
+              type="button"
+              :class="[
+                'provider-quota-query-config-modal__template-card',
+                'provider-quota-query-config-modal__template-card--detail',
+                { 'is-selected': selectedTemplate === option.value },
+              ]"
+              @click="handleSelectTemplate(option.value)"
+            >
+              <span class="provider-quota-query-config-modal__template-copy">
+                <span class="provider-quota-query-config-modal__template-name">{{ option.label }}</span>
+                <span class="provider-quota-query-config-modal__template-desc">{{ option.description }}</span>
+              </span>
+            </button>
+          </div>
+
+          <div
+            v-if="selectedTemplate === 'balance'"
             :class="[
-              'provider-quota-query-config-modal__template-card',
-              'provider-quota-query-config-modal__template-card--detail',
-              { 'is-selected': selectedTemplate === option.value },
+              'provider-quota-query-config-modal__template-status',
+              { 'is-warning': !detectedBalanceProviderOption },
             ]"
-            @click="handleSelectTemplate(option.value)"
           >
-            <span class="provider-quota-query-config-modal__template-copy">
-              <span class="provider-quota-query-config-modal__template-name">{{ option.label }}</span>
-              <span class="provider-quota-query-config-modal__template-desc">{{ option.description }}</span>
+            <span class="provider-quota-query-config-modal__template-status-badge">
+              {{ detectedBalanceProviderOption
+                ? t('components.main.form.hints.providerQuotaQueryBalanceDetectedBadge', {
+                  provider: detectedBalanceProviderOption.label,
+                })
+                : t('components.main.form.hints.providerQuotaQueryBalanceUnsupportedBadge') }}
             </span>
-          </button>
-        </div>
+            <p class="provider-quota-query-config-modal__template-status-text">
+              {{ detectedBalanceProviderOption
+                ? t('components.main.form.hints.providerQuotaQueryBalanceDetected', {
+                  provider: detectedBalanceProviderOption.label,
+                })
+                : t('components.main.form.hints.providerQuotaQueryBalanceUnsupported', {
+                  url: `${props.providerApiUrl ?? ''}`.trim() || '-',
+                }) }}
+            </p>
+          </div>
+        </section>
 
-        <div
-          v-if="selectedTemplate === 'balance'"
-          :class="[
-            'provider-quota-query-config-modal__template-status',
-            { 'is-warning': !detectedBalanceProviderOption },
-          ]"
+        <section class="provider-quota-query-config-modal__section">
+          <div class="provider-quota-query-config-modal__section-header">
+            <div>
+              <p class="provider-quota-query-config-modal__title">
+                {{ t('components.main.form.labels.providerQuotaQueryTiming') }}
+              </p>
+              <p class="provider-quota-query-config-modal__hint">
+                {{ t('components.main.form.hints.providerQuotaQueryAutoInterval') }}
+              </p>
+            </div>
+          </div>
+
+          <div class="provider-quota-query-config-modal__field-grid">
+            <label class="form-field provider-quota-query-config-modal__field">
+              <span>{{ t('components.main.form.labels.providerQuotaQueryTimeout') }}</span>
+              <input
+                v-model.number="draft.timeout"
+                type="number"
+                min="2"
+                max="30"
+                step="1"
+                class="mac-input"
+                :placeholder="t('components.main.form.placeholders.providerQuotaQueryTimeout')"
+              />
+              <span class="field-hint">{{ t('components.main.form.hints.providerQuotaQueryTimeout') }}</span>
+            </label>
+
+            <label class="form-field provider-quota-query-config-modal__field">
+              <span>{{ t('components.main.form.labels.providerQuotaQueryAutoInterval') }}</span>
+              <input
+                v-model.number="draft.autoQueryInterval"
+                type="number"
+                min="0"
+                max="1440"
+                step="1"
+                class="mac-input"
+                :placeholder="t('components.main.form.placeholders.providerQuotaQueryAutoInterval')"
+              />
+              <span class="field-hint">{{ t('components.main.form.hints.providerQuotaQueryAutoInterval') }}</span>
+            </label>
+          </div>
+        </section>
+
+        <section
+          v-if="selectedTemplate === 'token_plan'"
+          class="provider-quota-query-config-modal__section"
         >
-          <span class="provider-quota-query-config-modal__template-status-badge">
-            {{ detectedBalanceProviderOption
-              ? t('components.main.form.hints.providerQuotaQueryBalanceDetectedBadge', {
-                provider: detectedBalanceProviderOption.label,
-              })
-              : t('components.main.form.hints.providerQuotaQueryBalanceUnsupportedBadge') }}
-          </span>
-          <p class="provider-quota-query-config-modal__template-status-text">
-            {{ detectedBalanceProviderOption
-              ? t('components.main.form.hints.providerQuotaQueryBalanceDetected', {
-                provider: detectedBalanceProviderOption.label,
-              })
-              : t('components.main.form.hints.providerQuotaQueryBalanceUnsupported', {
-                url: `${props.providerApiUrl ?? ''}`.trim() || '-',
-              }) }}
-          </p>
-        </div>
-      </section>
-
-      <section class="provider-quota-query-config-modal__section">
-        <div class="provider-quota-query-config-modal__section-header">
-          <div>
-            <p class="provider-quota-query-config-modal__title">
-              {{ t('components.main.form.labels.providerQuotaQueryTiming') }}
-            </p>
-            <p class="provider-quota-query-config-modal__hint">
-              {{ t('components.main.form.hints.providerQuotaQueryAutoInterval') }}
-            </p>
+          <div class="provider-quota-query-config-modal__section-header">
+            <div>
+              <p class="provider-quota-query-config-modal__title">
+                {{ t('components.main.form.labels.providerQuotaQueryTokenPlanProvider') }}
+              </p>
+              <p class="provider-quota-query-config-modal__hint">
+                {{ t('components.main.form.hints.providerQuotaQueryTemplateTokenPlan') }}
+              </p>
+            </div>
           </div>
-        </div>
 
-        <div class="provider-quota-query-config-modal__field-grid">
-          <label class="form-field provider-quota-query-config-modal__field">
-            <span>{{ t('components.main.form.labels.providerQuotaQueryTimeout') }}</span>
-            <input
-              v-model.number="draft.timeout"
-              type="number"
-              min="2"
-              max="30"
-              step="1"
-              class="mac-input"
-              :placeholder="t('components.main.form.placeholders.providerQuotaQueryTimeout')"
-            />
-            <span class="field-hint">{{ t('components.main.form.hints.providerQuotaQueryTimeout') }}</span>
-          </label>
-
-          <label class="form-field provider-quota-query-config-modal__field">
-            <span>{{ t('components.main.form.labels.providerQuotaQueryAutoInterval') }}</span>
-            <input
-              v-model.number="draft.autoQueryInterval"
-              type="number"
-              min="0"
-              max="1440"
-              step="1"
-              class="mac-input"
-              :placeholder="t('components.main.form.placeholders.providerQuotaQueryAutoInterval')"
-            />
-            <span class="field-hint">{{ t('components.main.form.hints.providerQuotaQueryAutoInterval') }}</span>
-          </label>
-        </div>
-      </section>
-
-      <section
-        v-if="selectedTemplate === 'token_plan'"
-        class="provider-quota-query-config-modal__section"
-      >
-        <div class="provider-quota-query-config-modal__section-header">
-          <div>
-            <p class="provider-quota-query-config-modal__title">
-              {{ t('components.main.form.labels.providerQuotaQueryTokenPlanProvider') }}
-            </p>
-            <p class="provider-quota-query-config-modal__hint">
-              {{ t('components.main.form.hints.providerQuotaQueryTemplateTokenPlan') }}
-            </p>
+          <div class="provider-quota-query-config-modal__template-grid provider-quota-query-config-modal__template-grid--compact">
+            <button
+              v-for="provider in tokenPlanProviders"
+              :key="provider.value"
+              type="button"
+              :class="[
+                'provider-quota-query-config-modal__template-card',
+                'provider-quota-query-config-modal__template-card--compact',
+                { 'is-selected': draft.tokenPlanProvider === provider.value },
+              ]"
+              @click="draft.tokenPlanProvider = provider.value"
+            >
+              <span class="provider-quota-query-config-modal__template-name">{{ provider.label }}</span>
+            </button>
           </div>
-        </div>
+        </section>
 
-        <div class="provider-quota-query-config-modal__template-grid provider-quota-query-config-modal__template-grid--compact">
-          <button
-            v-for="provider in tokenPlanProviders"
-            :key="provider.value"
-            type="button"
-            :class="[
-              'provider-quota-query-config-modal__template-card',
-              'provider-quota-query-config-modal__template-card--compact',
-              { 'is-selected': draft.tokenPlanProvider === provider.value },
-            ]"
-            @click="draft.tokenPlanProvider = provider.value"
-          >
-            <span class="provider-quota-query-config-modal__template-name">{{ provider.label }}</span>
-          </button>
-        </div>
-      </section>
-
-      <section
-        v-if="showCredentialsSection"
-        class="provider-quota-query-config-modal__section"
-      >
-        <div class="provider-quota-query-config-modal__section-header">
-          <div>
-            <p class="provider-quota-query-config-modal__title">
-              {{ t('components.main.form.labels.providerQuotaQueryCredentials') }}
-            </p>
-            <p class="provider-quota-query-config-modal__hint">
-              {{ credentialHint }}
-            </p>
+        <section
+          v-if="showCredentialsSection"
+          class="provider-quota-query-config-modal__section"
+        >
+          <div class="provider-quota-query-config-modal__section-header">
+            <div>
+              <p class="provider-quota-query-config-modal__title">
+                {{ t('components.main.form.labels.providerQuotaQueryCredentials') }}
+              </p>
+              <p class="provider-quota-query-config-modal__hint">
+                {{ credentialHint }}
+              </p>
+            </div>
           </div>
-        </div>
 
-        <div class="provider-quota-query-config-modal__field-grid">
-          <label v-if="showBaseUrlField" class="form-field provider-quota-query-config-modal__field">
-            <span>{{ t('components.main.form.labels.providerQuotaQueryDedicatedBaseUrl') }}</span>
-            <BaseInput
-              v-model="draft.baseUrl"
-              type="text"
-              :placeholder="t('components.main.form.placeholders.providerQuotaQueryBaseUrl')"
-            />
-          </label>
+          <div class="provider-quota-query-config-modal__field-grid">
+            <label v-if="showBaseUrlField" class="form-field provider-quota-query-config-modal__field">
+              <span>{{ t('components.main.form.labels.providerQuotaQueryDedicatedBaseUrl') }}</span>
+              <BaseInput
+                v-model="draft.baseUrl"
+                type="text"
+                :placeholder="t('components.main.form.placeholders.providerQuotaQueryBaseUrl')"
+              />
+            </label>
 
-          <label v-if="showApiKeyField" class="form-field provider-quota-query-config-modal__field">
-            <span>{{ t('components.main.form.labels.providerQuotaQueryDedicatedApiKey') }}</span>
-            <BaseInput
-              v-model="draft.apiKey"
-              type="text"
-              :placeholder="t('components.main.form.placeholders.providerQuotaQueryApiKey')"
-            />
-          </label>
+            <label v-if="showApiKeyField" class="form-field provider-quota-query-config-modal__field">
+              <span>{{ t('components.main.form.labels.providerQuotaQueryDedicatedApiKey') }}</span>
+              <BaseInput
+                v-model="draft.apiKey"
+                type="text"
+                :placeholder="t('components.main.form.placeholders.providerQuotaQueryApiKey')"
+              />
+            </label>
 
-          <label v-if="showAccessTokenField" class="form-field provider-quota-query-config-modal__field">
-            <span>{{ t('components.main.form.labels.providerQuotaQueryAccessToken') }}</span>
-            <BaseInput
-              v-model="draft.accessToken"
-              type="text"
-              :placeholder="t('components.main.form.placeholders.providerQuotaQueryAccessToken')"
-            />
-            <span class="field-hint">{{ t('components.main.form.hints.providerQuotaQueryAccessTokenHint') }}</span>
-          </label>
+            <label v-if="showAccessTokenField" class="form-field provider-quota-query-config-modal__field">
+              <span>{{ t('components.main.form.labels.providerQuotaQueryAccessToken') }}</span>
+              <BaseInput
+                v-model="draft.accessToken"
+                type="text"
+                :placeholder="t('components.main.form.placeholders.providerQuotaQueryAccessToken')"
+              />
+              <span class="field-hint">{{ t('components.main.form.hints.providerQuotaQueryAccessTokenHint') }}</span>
+            </label>
 
-          <label v-if="showUserIdField" class="form-field provider-quota-query-config-modal__field">
-            <span>{{ t('components.main.form.labels.providerQuotaQueryUserId') }}</span>
-            <BaseInput
-              v-model="draft.userId"
-              type="text"
-              :placeholder="t('components.main.form.placeholders.providerQuotaQueryUserId')"
-            />
-            <span class="field-hint">{{ t('components.main.form.hints.providerQuotaQueryUserIdHint') }}</span>
-          </label>
-        </div>
-      </section>
-
-      <section
-        v-if="showScriptSection"
-        class="provider-quota-query-config-modal__section"
-      >
-        <div class="provider-quota-query-config-modal__section-header provider-quota-query-config-modal__section-header--with-action">
-          <div>
-            <p class="provider-quota-query-config-modal__title">
-              {{ t('components.main.form.labels.providerQuotaQueryCode') }}
-            </p>
-            <p class="provider-quota-query-config-modal__hint">
-              {{ t('components.main.form.hints.providerQuotaQueryCodeHint') }}
-            </p>
+            <label v-if="showUserIdField" class="form-field provider-quota-query-config-modal__field">
+              <span>{{ t('components.main.form.labels.providerQuotaQueryUserId') }}</span>
+              <BaseInput
+                v-model="draft.userId"
+                type="text"
+                :placeholder="t('components.main.form.placeholders.providerQuotaQueryUserId')"
+              />
+              <span class="field-hint">{{ t('components.main.form.hints.providerQuotaQueryUserIdHint') }}</span>
+            </label>
           </div>
-          <BaseButton variant="outline" type="button" @click="handleLoadPresetCode">
-            {{ t('components.main.form.actions.providerQuotaQueryLoadPreset') }}
-          </BaseButton>
-        </div>
+        </section>
 
-        <JsonCodeEditor
+        <section
           v-if="showScriptSection"
-          v-model="draft.code"
-          mode="plain"
-          :rows="20"
-          :show-validation="false"
-          :surface-height="'360px'"
-          :placeholder="t('components.main.form.placeholders.providerQuotaQueryCode')"
-        />
-      </section>
+          class="provider-quota-query-config-modal__section"
+        >
+          <div class="provider-quota-query-config-modal__section-header provider-quota-query-config-modal__section-header--with-action">
+            <div>
+              <p class="provider-quota-query-config-modal__title">
+                {{ t('components.main.form.labels.providerQuotaQueryCode') }}
+              </p>
+              <p class="provider-quota-query-config-modal__hint">
+                {{ t('components.main.form.hints.providerQuotaQueryCodeHint') }}
+              </p>
+            </div>
+            <div class="provider-quota-query-config-modal__section-actions">
+              <BaseButton variant="outline" type="button" @click="handleLoadPresetCode">
+                {{ t('components.main.form.actions.providerQuotaQueryLoadPreset') }}
+              </BaseButton>
+              <BaseButton variant="outline" type="button" @click="openPresetEditor">
+                {{ t('components.main.form.actions.providerQuotaQueryEditPreset') }}
+              </BaseButton>
+            </div>
+          </div>
 
-      <footer class="provider-quota-query-config-modal__actions">
+          <JsonCodeEditor
+            v-if="showScriptSection"
+            v-model="draft.code"
+            mode="plain"
+            :rows="20"
+            :show-validation="false"
+            :surface-height="'360px'"
+            :placeholder="t('components.main.form.placeholders.providerQuotaQueryCode')"
+          />
+        </section>
+      </div>
+
+      <footer class="provider-quota-query-config-modal__actions provider-quota-query-config-modal__actions--fixed">
         <BaseButton variant="outline" type="button" @click="$emit('close')">
           {{ t('components.main.form.actions.cancel') }}
         </BaseButton>
@@ -258,6 +266,112 @@
       </footer>
     </form>
   </InlineModal>
+
+  <InlineModal
+    :open="presetEditorOpen"
+    :title="t('components.main.form.labels.providerQuotaQueryPresetEditor')"
+    :body-scrollable="true"
+    :panel-width="'min(860px, 92vw)'"
+    @close="requestClosePresetEditor"
+  >
+    <form class="provider-quota-query-preset-editor" @submit.prevent="handleSavePresetCode">
+      <section class="provider-quota-query-config-modal__section">
+        <div class="provider-quota-query-config-modal__section-header">
+          <div>
+            <p class="provider-quota-query-config-modal__title">
+              {{ selectedTemplateLabel }}
+            </p>
+            <p class="provider-quota-query-config-modal__hint">
+              {{ t('components.main.form.hints.providerQuotaQueryPresetEditor') }}
+            </p>
+          </div>
+          <BaseButton variant="outline" type="button" @click="createPresetDraft">
+            {{ t('components.main.form.actions.providerQuotaQueryAddPreset') }}
+          </BaseButton>
+        </div>
+
+        <div class="provider-quota-query-preset-editor__layout">
+          <aside class="provider-quota-query-preset-editor__list">
+            <button
+              v-for="preset in presetEditorItems"
+              :key="preset.id"
+              type="button"
+              :class="[
+                'provider-quota-query-preset-editor__item',
+                { 'is-selected': selectedPresetId === preset.id },
+              ]"
+              @click="selectPresetDraft(preset.id)"
+            >
+              <span class="provider-quota-query-preset-editor__item-name">{{ preset.name }}</span>
+              <span
+                v-if="currentPresetGroup.defaultId === preset.id"
+                class="provider-quota-query-preset-editor__item-badge"
+              >
+                {{ t('components.main.form.labels.providerQuotaQueryDefaultPreset') }}
+              </span>
+            </button>
+            <p v-if="presetEditorItems.length === 0" class="provider-quota-query-preset-editor__empty">
+              {{ t('components.main.form.hints.providerQuotaQueryNoPresets') }}
+            </p>
+          </aside>
+
+          <div class="provider-quota-query-preset-editor__body">
+            <label class="form-field">
+              <span>{{ t('components.main.form.labels.providerQuotaQueryPresetName') }}</span>
+              <BaseInput
+                v-model="presetEditorName"
+                type="text"
+                :placeholder="t('components.main.form.placeholders.providerQuotaQueryPresetName')"
+              />
+            </label>
+
+            <JsonCodeEditor
+              v-model="presetEditorText"
+              mode="plain"
+              :rows="20"
+              :show-validation="false"
+              :surface-height="'360px'"
+              :placeholder="t('components.main.form.placeholders.providerQuotaQueryCode')"
+            />
+          </div>
+        </div>
+        <p v-if="presetEditorError" class="provider-quota-query-preset-editor__error">
+          {{ presetEditorError }}
+        </p>
+      </section>
+
+      <footer class="provider-quota-query-config-modal__actions">
+        <BaseButton variant="outline" type="button" @click="requestClosePresetEditor">
+          {{ t('components.main.form.actions.cancel') }}
+        </BaseButton>
+        <BaseButton
+          type="button"
+          variant="outline"
+          :disabled="!selectedPresetId || presetEditorSaving || presetEditorDeleting || presetEditorDefaulting"
+          @click="handleDeletePresetCode"
+        >
+          {{ presetEditorDeleting
+            ? t('components.main.form.actions.providerQuotaQueryDeletingPreset')
+            : t('components.main.form.actions.providerQuotaQueryDeletePreset') }}
+        </BaseButton>
+        <BaseButton
+          type="button"
+          variant="outline"
+          :disabled="!selectedPresetId || currentPresetGroup.defaultId === selectedPresetId || presetEditorSaving || presetEditorDeleting || presetEditorDefaulting"
+          @click="handleSetDefaultPresetCode"
+        >
+          {{ presetEditorDefaulting
+            ? t('components.main.form.actions.providerQuotaQuerySettingDefaultPreset')
+            : t('components.main.form.actions.providerQuotaQuerySetDefaultPreset') }}
+        </BaseButton>
+        <BaseButton type="submit" :disabled="presetEditorSaving || presetEditorDeleting || presetEditorDefaulting">
+          {{ presetEditorSaving
+            ? t('components.main.form.actions.providerQuotaQuerySavingPreset')
+            : t('components.main.form.actions.save') }}
+        </BaseButton>
+      </footer>
+    </form>
+  </InlineModal>
 </template>
 
 <script setup lang="ts">
@@ -267,7 +381,14 @@ import BaseButton from '../../common/BaseButton.vue'
 import BaseInput from '../../common/BaseInput.vue'
 import InlineModal from '../../common/InlineModal.vue'
 import JsonCodeEditor from '../../common/JsonCodeEditor.vue'
-import { queryProviderQuota } from '../../../services/providerQuotaQuery'
+import {
+  fetchAppSettings,
+  saveAppSettings,
+  type ProviderQuotaQueryPresetEntry,
+  type ProviderQuotaQueryPresetGroup,
+  type ProviderQuotaQueryPresetGroups,
+} from '../../../services/appSettings'
+import { queryProviderQuota, validateProviderQuotaScriptPreset } from '../../../services/providerQuotaQuery'
 import { showToast } from '../../../utils/toast'
 import {
   detectProviderQuotaBalanceProvider,
@@ -288,6 +409,7 @@ import {
 
 const DEFAULT_TIMEOUT = 10
 const DEFAULT_AUTO_QUERY_INTERVAL = 5
+const editablePresetTemplateTypes = new Set<ProviderQuotaTemplateType>(['custom', 'general', 'newapi'])
 
 const props = defineProps<{
   open: boolean
@@ -316,6 +438,17 @@ const draft = reactive<ProviderQuotaQueryConfig>({
   autoQueryInterval: DEFAULT_AUTO_QUERY_INTERVAL,
 })
 const testing = ref(false)
+const presetGroups = ref<ProviderQuotaQueryPresetGroups>({})
+const presetEditorOpen = ref(false)
+const selectedPresetId = ref('')
+const presetEditorName = ref('')
+const presetEditorText = ref('')
+const presetEditorSnapshotName = ref('')
+const presetEditorSnapshotText = ref('')
+const presetEditorError = ref('')
+const presetEditorSaving = ref(false)
+const presetEditorDeleting = ref(false)
+const presetEditorDefaulting = ref(false)
 
 const detectedTokenPlanProvider = computed(() => (
   detectProviderQuotaTokenPlanProvider(props.providerApiUrl)
@@ -337,6 +470,15 @@ const detectedBalanceProviderOption = computed(() => (
 ))
 const selectedTemplate = computed<ProviderQuotaTemplateType>(() => (
   draft.templateType ?? 'general'
+))
+const selectedTemplateLabel = computed(() => t(providerQuotaTemplateLabelKeyMap[selectedTemplate.value]))
+const currentPresetGroup = computed<ProviderQuotaQueryPresetGroup>(() => (
+  presetGroups.value[selectedTemplate.value] ?? { items: [] }
+))
+const presetEditorItems = computed(() => currentPresetGroup.value.items ?? [])
+const hasPresetEditorUnsavedChanges = computed(() => (
+  presetEditorName.value !== presetEditorSnapshotName.value
+    || presetEditorText.value !== presetEditorSnapshotText.value
 ))
 const showScriptSection = computed(() => (
   selectedTemplate.value === 'custom'
@@ -449,6 +591,19 @@ function buildPresetCode(templateType: ProviderQuotaTemplateType): string {
     default:
       return ''
   }
+}
+
+function resolvePresetCode(templateType: ProviderQuotaTemplateType): string {
+  if (!editablePresetTemplateTypes.has(templateType)) {
+    return buildPresetCode(templateType)
+  }
+
+  const group = presetGroups.value[templateType]
+  const defaultPreset = group?.items?.find((item) => item.id === group.defaultId)
+  const customCode = `${defaultPreset?.code ?? ''}`.trim()
+  if (customCode) return customCode
+
+  return buildPresetCode(templateType)
 }
 
 function createDefaultConfig(): ProviderQuotaQueryConfig {
@@ -636,8 +791,195 @@ function handleSelectTemplate(templateType: ProviderQuotaTemplateType) {
 
 function handleLoadPresetCode() {
   if (!showScriptTemplate(selectedTemplate.value)) return
-  draft.code = buildPresetCode(selectedTemplate.value)
+  draft.code = resolvePresetCode(selectedTemplate.value)
   showToast(t('components.main.form.toast.providerQuotaQueryPresetLoaded'), 'success')
+}
+
+function generatePresetId(templateType: ProviderQuotaTemplateType): string {
+  return `${templateType}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function createDefaultPresetGroup(): ProviderQuotaQueryPresetGroup {
+  return { items: [] }
+}
+
+function resolvePresetGroup(templateType: ProviderQuotaTemplateType): ProviderQuotaQueryPresetGroup {
+  return presetGroups.value[templateType] ?? createDefaultPresetGroup()
+}
+
+function updatePresetDraftFromId(presetId: string) {
+  const preset = resolvePresetGroup(selectedTemplate.value).items.find((item) => item.id === presetId)
+  selectedPresetId.value = preset?.id ?? ''
+  presetEditorName.value = preset?.name ?? t('components.main.form.placeholders.providerQuotaQueryPresetName')
+  presetEditorText.value = preset?.code ?? buildPresetCode(selectedTemplate.value)
+  presetEditorSnapshotName.value = presetEditorName.value
+  presetEditorSnapshotText.value = presetEditorText.value
+}
+
+async function loadPresetGroups() {
+  try {
+    const settings = await fetchAppSettings()
+    presetGroups.value = {
+      ...(settings.provider_quota_query_presets ?? {}),
+    }
+  } catch (error) {
+    console.error('failed to load provider quota query presets', error)
+    presetGroups.value = {}
+  }
+}
+
+async function openPresetEditor() {
+  if (!showScriptTemplate(selectedTemplate.value)) return
+  presetEditorError.value = ''
+  await loadPresetGroups()
+  const group = resolvePresetGroup(selectedTemplate.value)
+  const preset = group.items.find((item) => item.id === group.defaultId) ?? group.items[0]
+  updatePresetDraftFromId(preset?.id ?? '')
+  presetEditorOpen.value = true
+}
+
+function closePresetEditor() {
+  presetEditorOpen.value = false
+  presetEditorError.value = ''
+}
+
+function confirmDiscardPresetEditorChanges(): boolean {
+  if (!hasPresetEditorUnsavedChanges.value) return true
+  return confirm(t('components.main.form.confirmProviderQuotaQueryPresetDiscard'))
+}
+
+function requestClosePresetEditor() {
+  if (!confirmDiscardPresetEditorChanges()) return
+  closePresetEditor()
+}
+
+function createPresetDraft() {
+  if (!confirmDiscardPresetEditorChanges()) return
+  selectedPresetId.value = ''
+  presetEditorName.value = t('components.main.form.placeholders.providerQuotaQueryPresetName')
+  presetEditorText.value = buildPresetCode(selectedTemplate.value)
+  presetEditorSnapshotName.value = presetEditorName.value
+  presetEditorSnapshotText.value = presetEditorText.value
+  presetEditorError.value = ''
+}
+
+function selectPresetDraft(presetId: string) {
+  if (selectedPresetId.value === presetId) return
+  if (!confirmDiscardPresetEditorChanges()) return
+  presetEditorError.value = ''
+  updatePresetDraftFromId(presetId)
+}
+
+async function persistPresetGroups(nextGroups: ProviderQuotaQueryPresetGroups) {
+  const settings = await fetchAppSettings()
+  const savedSettings = await saveAppSettings({
+    ...settings,
+    provider_quota_query_preset_codes: {},
+    provider_quota_query_presets: nextGroups,
+  })
+  presetGroups.value = {
+    ...(savedSettings.provider_quota_query_presets ?? {}),
+  }
+}
+
+async function handleSavePresetCode() {
+  if (!showScriptTemplate(selectedTemplate.value)) return
+  presetEditorError.value = ''
+  presetEditorSaving.value = true
+  try {
+    const nextName = presetEditorName.value.trim()
+    const nextCode = presetEditorText.value.trim()
+    if (!nextName) {
+      presetEditorError.value = t('components.main.form.errors.providerQuotaQueryPresetNameRequired')
+      return
+    }
+    const validation = await validateProviderQuotaScriptPreset(selectedTemplate.value, nextCode)
+    if (!validation.valid) {
+      presetEditorError.value = validation.error || t('components.main.form.errors.providerQuotaQueryPresetInvalid')
+      return
+    }
+    const group = resolvePresetGroup(selectedTemplate.value)
+    const presetId = selectedPresetId.value || generatePresetId(selectedTemplate.value)
+    const nextItem: ProviderQuotaQueryPresetEntry = {
+      id: presetId,
+      name: nextName,
+      code: nextCode,
+      updatedAt: Date.now(),
+    }
+    const nextItems = group.items.some((item) => item.id === presetId)
+      ? group.items.map((item) => item.id === presetId ? nextItem : item)
+      : [...group.items, nextItem]
+    await persistPresetGroups({
+      ...presetGroups.value,
+      [selectedTemplate.value]: {
+        defaultId: group.defaultId || presetId,
+        items: nextItems,
+      },
+    })
+    selectedPresetId.value = presetId
+    presetEditorName.value = nextName
+    presetEditorText.value = nextCode
+    presetEditorSnapshotName.value = nextName
+    presetEditorSnapshotText.value = nextCode
+    showToast(t('components.main.form.toast.providerQuotaQueryPresetSaved'), 'success')
+  } catch (error) {
+    presetEditorError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    presetEditorSaving.value = false
+  }
+}
+
+async function handleDeletePresetCode() {
+  if (!showScriptTemplate(selectedTemplate.value)) return
+  if (!selectedPresetId.value) return
+  if (!confirm(t('components.main.form.confirmProviderQuotaQueryPresetDelete'))) return
+  presetEditorError.value = ''
+  presetEditorDeleting.value = true
+  try {
+    const group = resolvePresetGroup(selectedTemplate.value)
+    const nextItems = group.items.filter((item) => item.id !== selectedPresetId.value)
+    const nextDefaultId = group.defaultId === selectedPresetId.value ? nextItems[0]?.id ?? '' : group.defaultId
+    const nextGroups = {
+      ...presetGroups.value,
+      [selectedTemplate.value]: {
+        defaultId: nextDefaultId,
+        items: nextItems,
+      },
+    }
+    if (nextItems.length === 0) {
+      delete nextGroups[selectedTemplate.value]
+    }
+    await persistPresetGroups(nextGroups)
+    const nextPreset = nextItems.find((item) => item.id === nextDefaultId) ?? nextItems[0]
+    updatePresetDraftFromId(nextPreset?.id ?? '')
+    showToast(t('components.main.form.toast.providerQuotaQueryPresetDeleted'), 'success')
+  } catch (error) {
+    presetEditorError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    presetEditorDeleting.value = false
+  }
+}
+
+async function handleSetDefaultPresetCode() {
+  if (!showScriptTemplate(selectedTemplate.value)) return
+  if (!selectedPresetId.value) return
+  presetEditorError.value = ''
+  presetEditorDefaulting.value = true
+  try {
+    const group = resolvePresetGroup(selectedTemplate.value)
+    await persistPresetGroups({
+      ...presetGroups.value,
+      [selectedTemplate.value]: {
+        defaultId: selectedPresetId.value,
+        items: group.items,
+      },
+    })
+    showToast(t('components.main.form.toast.providerQuotaQueryPresetDefaultSet'), 'success')
+  } catch (error) {
+    presetEditorError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    presetEditorDefaulting.value = false
+  }
 }
 
 async function handleTest() {
@@ -711,6 +1053,9 @@ watch(
   (open) => {
     if (open) {
       resetDraft()
+      void loadPresetGroups()
+    } else {
+      closePresetEditor()
     }
   },
 )
@@ -721,12 +1066,37 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 16px;
+  flex: 1 1 auto;
+  height: 100%;
   width: 100%;
+  min-height: 0;
   min-width: 0;
 }
 
 .provider-quota-query-config-modal > * {
   min-width: 0;
+}
+
+:global(.provider-quota-query-config-modal-shell) {
+  height: min(860px, calc(100vh - 48px));
+  max-height: calc(100vh - 48px);
+}
+
+:global(.provider-quota-query-config-modal-shell .modal-body) {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.provider-quota-query-config-modal__content {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 4px 2px 0;
 }
 
 .provider-quota-query-config-modal__section {
@@ -751,6 +1121,14 @@ watch(
 
 .provider-quota-query-config-modal__section-header--with-action {
   align-items: center;
+}
+
+.provider-quota-query-config-modal__section-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .provider-quota-query-config-modal__switch-row {
@@ -932,6 +1310,108 @@ watch(
   flex-shrink: 0;
 }
 
+.provider-quota-query-config-modal__actions--fixed {
+  margin: 0 -24px -24px;
+  padding: 12px 24px max(14px, env(safe-area-inset-bottom));
+  box-shadow: 0 -16px 28px rgba(15, 23, 42, 0.08);
+}
+
+.provider-quota-query-preset-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  min-width: 0;
+}
+
+.provider-quota-query-preset-editor__layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 240px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+
+.provider-quota-query-preset-editor__list,
+.provider-quota-query-preset-editor__body {
+  min-width: 0;
+}
+
+.provider-quota-query-preset-editor__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid color-mix(in srgb, var(--mac-border) 88%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--mac-surface) 82%, transparent);
+}
+
+.provider-quota-query-preset-editor__item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--mac-text);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.provider-quota-query-preset-editor__item:hover,
+.provider-quota-query-preset-editor__item.is-selected {
+  border-color: color-mix(in srgb, var(--mac-accent) 38%, var(--mac-border));
+  background: color-mix(in srgb, var(--mac-accent) 9%, transparent);
+}
+
+.provider-quota-query-preset-editor__item-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.provider-quota-query-preset-editor__item-badge {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mac-accent) 12%, transparent);
+  color: var(--mac-accent);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.provider-quota-query-preset-editor__empty {
+  margin: auto 0;
+  padding: 14px 8px;
+  color: var(--mac-text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
+}
+
+.provider-quota-query-preset-editor__body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.provider-quota-query-preset-editor__error {
+  margin: 10px 0 0;
+  color: #dc2626;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
 :global(.dark) .provider-quota-query-config-modal__section {
   background: color-mix(in srgb, rgba(255, 255, 255, 0.04) 70%, rgba(17, 24, 39, 0.92));
   border-color: rgba(255, 255, 255, 0.08);
@@ -976,6 +1456,10 @@ watch(
   color: rgba(255, 255, 255, 0.66);
 }
 
+:global(.dark) .provider-quota-query-config-modal__actions--fixed {
+  box-shadow: 0 -18px 34px rgba(2, 6, 23, 0.36);
+}
+
 @media (max-width: 980px) {
   .provider-quota-query-config-modal__template-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -989,8 +1473,25 @@ watch(
     align-items: stretch;
   }
 
+  .provider-quota-query-config-modal__section-actions {
+    justify-content: stretch;
+  }
+
   .provider-quota-query-config-modal__template-grid,
   .provider-quota-query-config-modal__template-grid--compact {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .provider-quota-query-config-modal__actions--fixed {
+    flex-wrap: wrap;
+    justify-content: stretch;
+  }
+
+  .provider-quota-query-config-modal__actions--fixed > * {
+    flex: 1 1 120px;
+  }
+
+  .provider-quota-query-preset-editor__layout {
     grid-template-columns: minmax(0, 1fr);
   }
 }

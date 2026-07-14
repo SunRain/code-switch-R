@@ -21,6 +21,7 @@ import {
 } from '../adapters/providerCardMappers'
 import type { ProviderStatDisplay, ProviderTab, TranslateFn } from '../types'
 import { buildProviderCostDisplay } from '../utils/providerCostDisplay'
+import { formatAdaptiveDurationSeconds } from '../../../utils/durationFormat'
 
 type UseProviderStatsOptions = {
   t: TranslateFn
@@ -61,13 +62,7 @@ const toPositiveFiniteNumber = (value: unknown) => {
   return numeric
 }
 
-const formatAverageFirstTokenMs = (value: unknown) => {
-  const seconds = toPositiveFiniteNumber(value)
-  if (seconds <= 0) return '—'
-  const milliseconds = seconds * 1000
-  const precision = milliseconds >= 100 ? 0 : milliseconds >= 10 ? 1 : 2
-  return `${milliseconds.toFixed(precision)} ms`
-}
+const formatAverageFirstTokenDuration = (value: unknown) => formatAdaptiveDurationSeconds(value)
 
 const formatAverageTokensPerSecond = (value: unknown) => {
   const tokensPerSecond = toPositiveFiniteNumber(value)
@@ -315,7 +310,8 @@ export function useProviderStats(options: UseProviderStatsOptions) {
     const outputTokens = Number.isFinite(Number(stat.output_tokens)) ? Number(stat.output_tokens) : 0
     const cacheReadTokens = Number.isFinite(Number(stat.cache_read_tokens)) ? Number(stat.cache_read_tokens) : 0
     const totalTokens = Math.max(0, inputTokens + outputTokens + cacheReadTokens)
-    const successRateValue = Number.isFinite(stat.success_rate) ? clamp(stat.success_rate, 0, 1) : null
+    const totalRequests = Number(stat.total_requests ?? 0)
+    const successRateValue = totalRequests > 0 && Number.isFinite(stat.success_rate) ? clamp(stat.success_rate, 0, 1) : null
     const successRateLabel = successRateValue !== null ? formatSuccessRateLabel(successRateValue) : ''
     const successRateClass = successRateValue !== null ? successRateClassName(successRateValue) : ''
     const ttftSampleCountRaw = Number(stat.ttft_sample_count ?? 0)
@@ -330,7 +326,6 @@ export function useProviderStats(options: UseProviderStatsOptions) {
     const performanceHint = t('components.main.providers.performanceHint', {
       ttftSamples: formatMetric(ttftSampleCount),
       tpsSamples: formatMetric(tpsSampleCount),
-      minWindowMs: 50,
     })
 
     return {
@@ -341,7 +336,7 @@ export function useProviderStats(options: UseProviderStatsOptions) {
       costParts: costDisplay.parts,
       costFormatted: costDisplay.formatted,
       costValue: normalizedCost,
-      ttft: formatAverageFirstTokenMs(stat.avg_first_token_sec),
+      ttft: formatAverageFirstTokenDuration(stat.avg_first_token_sec),
       tps: formatAverageTokensPerSecond(stat.avg_tokens_per_sec),
       performanceHint,
       successRateLabel,

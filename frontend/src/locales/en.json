@@ -69,6 +69,7 @@
     "prompts": "Prompts",
     "mcp": "MCP",
     "skill": "Skills",
+    "auth": "Auth",
     "gemini": "Gemini",
     "availability": "Availability",
     "speedtest": "Speed Test",
@@ -134,6 +135,16 @@
       "failed": "The latest health check failed. Investigate the upstream path.",
       "disabled": "This node is currently excluded from automatic health checks."
     },
+    "logStatus": {
+      "operational": "Stable",
+      "degraded": "Minor Errors",
+      "failed": "High Errors"
+    },
+    "logStatusDescription": {
+      "operational": "The error ratio is within the stable range.",
+      "degraded": "The error ratio is slightly elevated.",
+      "failed": "The error ratio is high. Check the upstream path."
+    },
     "history": {
       "title": "90-day uptime history",
       "logTitle": "Last {range} log uptime",
@@ -145,7 +156,10 @@
       "noData": "No historical sample",
       "tooltip": {
         "status": "Status",
-        "latency": "Latency"
+        "latency": "Latency",
+        "errorRate": "Error rate",
+        "failedRequests": "Failed requests",
+        "slowRequests": "Slow requests"
       }
     },
     "card": {
@@ -309,7 +323,7 @@
       "modelMapping": {
         "label": "Model Mapping",
         "description": "Configure conversion rules from CLI aliases to provider API models",
-        "tooltip": "Map CLI requested model names to provider-specific names. Supports wildcard expansion and miss policy",
+        "tooltip": "With Claude model routing enabled, matched mappings skip provider model-list checks; unsupported targets return the upstream error",
         "ruleCount": "{count} rules configured",
         "empty": "No model mapping rules yet",
         "keyPlaceholder": "CLI model (e.g., claude-*)",
@@ -340,6 +354,13 @@
           "passthrough": "Pass through",
           "blockHint": "Unmatched models skip this provider.",
           "passthroughHint": "Unmatched models are forwarded to this provider with the original name."
+        },
+        "passthroughRules": {
+          "label": "Pass Rules",
+          "count": "{count}",
+          "placeholder": "e.g. glm-* or *glm*",
+          "add": "Add",
+          "remove": "Remove rule"
         },
         "examples": {
           "title": "Examples:",
@@ -640,9 +661,9 @@
         "tokens": "Tokens",
         "cost": "Cost",
         "successRate": "Success rate",
-        "performanceHint": "Scope: valid streaming samples from today only; TTFT = avg first-token latency (samples: {ttftSamples}), TPS = total output tokens / total generation time (samples: {tpsSamples}, generation windows < {minWindowMs}ms are filtered).",
+        "performanceHint": "Scope: the latest 5 successful streaming requests across days; TTFT = average first-token latency (samples: {ttftSamples}), TPS = average of each request's output tokens / total duration (samples: {tpsSamples}).",
         "loading": "Refreshing...",
-        "noData": "No data yet today",
+        "noData": "No data yet",
         "hostedLive": "Hosted",
         "currentRouted": "Current",
         "defaultRouted": "Default",
@@ -805,6 +826,9 @@
           "providerQuotaQueryUserId": "User ID",
           "providerQuotaQueryTokenPlanProvider": "Token Plan provider",
           "providerQuotaQueryCode": "Query script",
+          "providerQuotaQueryPresetEditor": "Edit preset",
+          "providerQuotaQueryPresetName": "Preset name",
+          "providerQuotaQueryDefaultPreset": "Default",
           "providerQuotaQueryManualOnly": "Manual only",
           "providerKey": "Provider ID",
           "opencodeNpm": "AI SDK package",
@@ -844,6 +868,7 @@
           "providerQuotaQueryTimeout": "10",
           "providerQuotaQueryAutoInterval": "5",
           "providerQuotaQueryCode": "Return request / extractor",
+          "providerQuotaQueryPresetName": "Custom preset",
           "providerKey": "e.g. deepseek, my-openai-compatible",
           "opencodeOptionKey": "timeout",
           "opencodeOptionValue": "600000",
@@ -899,6 +924,8 @@
           "providerQuotaQueryAccessTokenHint": "Used as the Bearer token for NewAPI requests.",
           "providerQuotaQueryUserIdHint": "Some NewAPI panels require an extra user id header.",
           "providerQuotaQueryCodeHint": "The script must return an object containing request and extractor. The extractor may return one object or an array of objects.",
+          "providerQuotaQueryPresetEditor": "After saving, this becomes the global script preset for the current template. The current script will not update automatically.",
+          "providerQuotaQueryNoPresets": "No custom presets yet. Click “Add preset” to save one.",
           "providerQuotaQueryAutoInterval": "Use 0 to disable polling and only query on manual refresh or reset.",
           "providerQuotaQueryTimeout": "Timeout is clamped to 2 - 30 seconds. Do not set anything ridiculous.",
           "providerQuotaQueryAutoEvery": "Auto every {minutes} min",
@@ -986,6 +1013,13 @@
           "testing": "Testing...",
           "providerQuotaQueryConfigure": "Configure query",
           "providerQuotaQueryLoadPreset": "Load preset",
+          "providerQuotaQueryEditPreset": "Edit preset",
+          "providerQuotaQueryAddPreset": "Add preset",
+          "providerQuotaQueryDeletePreset": "Delete",
+          "providerQuotaQueryDeletingPreset": "Deleting...",
+          "providerQuotaQuerySetDefaultPreset": "Set default",
+          "providerQuotaQuerySettingDefaultPreset": "Setting...",
+          "providerQuotaQuerySavingPreset": "Saving...",
           "providerQuotaQueryTest": "Test query",
           "providerQuotaQueryTesting": "Testing...",
           "addOpenCodeOption": "Add option",
@@ -1010,6 +1044,8 @@
         },
         "confirmDeleteTitle": "Remove vendor",
         "confirmDeleteMessage": "Are you sure you want to remove {name}? This action cannot be undone.",
+        "confirmProviderQuotaQueryPresetDiscard": "This preset has unsaved changes. Discard them?",
+        "confirmProviderQuotaQueryPresetDelete": "Delete the current preset? This cannot be undone.",
         "errors": {
           "invalidUrl": "Please enter a valid API URL",
           "requestBodyOverridesInvalid": "Failed to parse forced request body JSON: {error}",
@@ -1026,13 +1062,18 @@
           "providerKeyDuplicate": "This Provider ID already exists in the current list or live opencode.json.",
           "providerKeyStatusLoading": "Provider ID status is still loading. Please try saving again shortly.",
           "providerKeyStatusFailed": "Failed to check live Provider IDs: {error}",
+          "providerQuotaQueryPresetInvalid": "Preset script validation failed",
+          "providerQuotaQueryPresetNameRequired": "Enter a preset name",
           "opencodeModelsRequired": "Add at least one OpenCode model configuration."
         },
-        "saveFailed": "Failed to save provider configuration",
+        "saveFailed": "Failed to save provider configuration: {error}",
         "toast": {
           "providerQuotaQueryTestSuccess": "Quota query succeeded: ",
           "providerQuotaQueryTestFailed": "Quota query failed",
           "providerQuotaQueryPresetLoaded": "Preset code loaded for the current template",
+          "providerQuotaQueryPresetSaved": "Preset saved",
+          "providerQuotaQueryPresetDeleted": "Preset deleted",
+          "providerQuotaQueryPresetDefaultSet": "Default preset updated",
           "providerQuotaQueryScriptRequired": "Script-based templates cannot be saved while the query script is empty.",
           "providerQuotaQueryNewApiCredentialsRequired": "The NewApi template requires a Base URL, Access Token and User ID before it can be saved.",
           "providerQuotaQueryProviderCredentialsRequired": "This template needs a usable Base URL and API key before saving, otherwise it will fail as soon as quota polling starts.",
@@ -1514,6 +1555,33 @@
         "switchNotifyHint": "Send system notification when provider switches or gets blacklisted",
         "roundRobin": "Same-Level Round Robin",
         "roundRobinHint": "When enabled, providers at the same Level take turns handling requests; when disabled, always starts from the first",
+        "claudeModelRouting": "Model Routing",
+        "claudeModelRoutingHint": "Select compatible Claude providers by requested model",
+        "claudeModelAggregation": "Aggregate Claude Models",
+        "claudeModelAggregationHint": "Merge routable models from enabled providers",
+        "claudeModelMetadataStrategy": "Metadata strategy",
+        "claudeModelMetadataAggressive": "Aggressive",
+        "claudeModelMetadataConservative": "Conservative",
+        "claudeModelRefresh": "Refresh",
+        "claudeModelRefreshIdle": "Not refreshed yet",
+        "claudeModelRefreshing": "Refreshing models",
+        "claudeModelRefreshStatus": "{time} · {success} succeeded, {failure} failed",
+        "claudeModelRefreshResult": "Model refresh complete: {success} succeeded, {failure} failed",
+        "claudeModelRefreshFailed": "Model refresh failed: {error}",
+        "codexAuthSection": "Codex official features",
+        "preserveCodexOfficialAuthOnSwitch": "Keep official login",
+        "preserveCodexOfficialAuthOnSwitchHint": "Keep official plugins, mobile remote control, and session history while using third-party APIs.",
+        "unifyCodexSessionHistory": "Unified session history",
+        "unifyCodexSessionHistoryHint": "Show official and third-party sessions in one history list.",
+        "unifyCodexHistoryEnableTitle": "Enable unified history",
+        "unifyCodexHistoryEnableMessage": "The official subscription will run with the code-switch-r provider id. Existing official sessions can be migrated together.",
+        "unifyCodexHistoryMigrateExisting": "Migrate existing official sessions",
+        "unifyCodexHistoryDisableTitle": "Disable unified history",
+        "unifyCodexHistoryDisableMessage": "Disabling rewrites the Codex config. Migrated official sessions can be restored from backup.",
+        "unifyCodexHistoryRestoreBackup": "Restore migrated official sessions from backup",
+        "unifyCodexHistoryRestoreCompleted": "Sessions restored",
+        "unifyCodexHistoryRestoreSkipped": "No restorable backup",
+        "unifyCodexHistoryRestoreFailed": "Session restore failed",
         "captureRequestLogPayload": "Record Request/Response Payload",
         "captureRequestLogPayloadHint": "Disabled by default. When enabled, request and response bodies are viewable in logs.",
         "sanitizeRequestLogPayload": "Sanitize payload on save",
@@ -1786,6 +1854,45 @@
         "nothingToImport": "Nothing to import (all may have been imported)",
         "failed": "Import failed",
         "fileNotFound": "Config file not found, please check the path"
+      },
+      "codexOAuth": {
+        "title": "ChatGPT (Codex OAuth)",
+        "loggedIn": "Signed in",
+        "notLoggedIn": "Not signed in",
+        "login": "Sign in",
+        "logout": "Sign out",
+        "userCode": "Code",
+        "openVerify": "Open verification",
+        "copyVerify": "Copy link",
+        "pasteCallback": "Paste done",
+        "waiting": "Waiting for authorization…",
+        "defaultAccount": "Default",
+        "setDefault": "Set default",
+        "remove": "Remove",
+        "hint": "A Codex OAuth provider is created after sign-in.",
+        "loginSuccess": "Codex OAuth signed in",
+        "loginFailed": "Codex OAuth sign-in failed: {error}",
+        "openVerifyFailed": "Unable to open verification",
+        "copyVerifySuccess": "Verification link copied",
+        "copyVerifyFailed": "Unable to copy verification link",
+        "callbackURLMissing": "Copy the completed URL first",
+        "callbackURLInvalid": "Completed URL is invalid",
+        "callbackURLReadFailed": "Unable to read clipboard"
+      }
+    },
+    "auth": {
+      "hero": {
+        "eyebrow": "Auth Center",
+        "badge": "Managed login",
+        "title": "Auth",
+        "lead": "Manage official Codex sign-in while keeping third-party API routing under control."
+      },
+      "actions": {
+        "back": "Back home"
+      },
+      "codex": {
+        "title": "Codex",
+        "description": "Sign in with ChatGPT (Codex OAuth) to keep official plugins, mobile remote control, and Codex capabilities available."
       }
     },
     "mcp": {

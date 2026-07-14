@@ -20,6 +20,7 @@ import {
 } from '../utils/budgetUsage'
 
 export type HeatmapGranularity = 'hourly' | 'daily'
+export type ClaudeModelMetadataMergeStrategy = 'aggressive' | 'conservative'
 
 export const normalizeHeatmapGranularity = (
   value?: string | null,
@@ -73,10 +74,32 @@ export type AppSettings = {
   auto_connectivity_test: boolean
   enable_switch_notify: boolean // 供应商切换通知开关
   enable_round_robin: boolean   // 同 Level 轮询负载均衡开关
+  claude_model_routing_enabled: boolean
+  claude_model_aggregation_enabled: boolean
+  claude_model_metadata_merge_strategy: ClaudeModelMetadataMergeStrategy
+  preserve_codex_official_auth_on_switch: boolean
+  unify_codex_session_history: boolean
+  unify_codex_migrate_existing: boolean
   provider_concurrency_limits: Record<string, boolean>
+  provider_quota_query_preset_codes: Record<string, string>
+  provider_quota_query_presets: ProviderQuotaQueryPresetGroups
   capture_request_log_payload: boolean
   sanitize_request_log_payload: boolean
 }
+
+export type ProviderQuotaQueryPresetEntry = {
+  id: string
+  name: string
+  code: string
+  updatedAt?: number
+}
+
+export type ProviderQuotaQueryPresetGroup = {
+  defaultId?: string
+  items: ProviderQuotaQueryPresetEntry[]
+}
+
+export type ProviderQuotaQueryPresetGroups = Record<string, ProviderQuotaQueryPresetGroup>
 
 const DEFAULT_SETTINGS: AppSettings = {
   show_heatmap: true,
@@ -121,7 +144,15 @@ const DEFAULT_SETTINGS: AppSettings = {
   auto_connectivity_test: false,
   enable_switch_notify: true,  // 默认开启
   enable_round_robin: false,   // 默认关闭轮询
+  claude_model_routing_enabled: false,
+  claude_model_aggregation_enabled: false,
+  claude_model_metadata_merge_strategy: 'aggressive',
+  preserve_codex_official_auth_on_switch: false,
+  unify_codex_session_history: false,
+  unify_codex_migrate_existing: false,
   provider_concurrency_limits: {},
+  provider_quota_query_preset_codes: {},
+  provider_quota_query_presets: {},
   capture_request_log_payload: false,
   sanitize_request_log_payload: true,
 }
@@ -132,6 +163,8 @@ type AppSettingsResponse = Partial<AppSettings> & {
   budget_quota_used_adjustments_codex?: unknown
   budget_quota_settings_codex?: unknown
   provider_concurrency_limits?: unknown
+  provider_quota_query_preset_codes?: unknown
+  provider_quota_query_presets?: unknown
 }
 
 type SerializedBudgetQuotaAdjustments = {
@@ -153,6 +186,79 @@ const normalizeBooleanMap = (value: unknown): Record<string, boolean> => {
   return normalized
 }
 
+const normalizeProviderQuotaQueryPresetCodes = (value: unknown): Record<string, string> => {
+  if (!value || typeof value !== 'object') return {}
+  const allowedKeys = new Set(['custom', 'general', 'newapi'])
+  const normalized: Record<string, string> = {}
+  Object.entries(value as Record<string, unknown>).forEach(([key, code]) => {
+    const normalizedKey = key.trim().toLowerCase()
+    const normalizedCode = `${code ?? ''}`.trim()
+    if (!allowedKeys.has(normalizedKey) || !normalizedCode) return
+    normalized[normalizedKey] = normalizedCode
+  })
+  return normalized
+}
+
+const providerQuotaQueryPresetTypeSet = new Set(['custom', 'general', 'newapi'])
+
+const normalizeProviderQuotaQueryPresetGroups = (
+  value: unknown,
+  legacyCodes: Record<string, string> = {},
+): ProviderQuotaQueryPresetGroups => {
+  const normalized: ProviderQuotaQueryPresetGroups = {}
+  const source = value && typeof value === 'object'
+    ? value as Record<string, unknown>
+    : {}
+
+  Object.entries(source).forEach(([key, groupValue]) => {
+    const normalizedKey = key.trim().toLowerCase()
+    if (!providerQuotaQueryPresetTypeSet.has(normalizedKey) || !groupValue || typeof groupValue !== 'object') return
+
+    const rawGroup = groupValue as Record<string, unknown>
+    const seenIds = new Set<string>()
+    const rawItems = Array.isArray(rawGroup.items) ? rawGroup.items : []
+    const items: ProviderQuotaQueryPresetEntry[] = rawItems.flatMap((item, index) => {
+      if (!item || typeof item !== 'object') return []
+      const rawItem = item as Record<string, unknown>
+      const code = `${rawItem.code ?? ''}`.trim()
+      if (!code) return []
+      const fallbackId = `${normalizedKey}-${index + 1}`
+      const id = `${rawItem.id ?? fallbackId}`.trim() || fallbackId
+      if (seenIds.has(id)) return []
+      seenIds.add(id)
+      return [{
+        id,
+        name: `${rawItem.name ?? ''}`.trim() || '自定义预设',
+        code,
+        updatedAt: Number.isFinite(Number(rawItem.updatedAt)) ? Number(rawItem.updatedAt) : undefined,
+      }]
+    })
+
+    const defaultId = `${rawGroup.defaultId ?? ''}`.trim()
+    if (items.length > 0) {
+      normalized[normalizedKey] = {
+        defaultId: defaultId && seenIds.has(defaultId) ? defaultId : items[0]?.id,
+        items,
+      }
+    }
+  })
+
+  Object.entries(legacyCodes).forEach(([key, code]) => {
+    if (normalized[key]?.items.length) return
+    const id = `legacy-${key}`
+    normalized[key] = {
+      defaultId: id,
+      items: [{
+        id,
+        name: '自定义预设',
+        code,
+      }],
+    }
+  })
+
+  return normalized
+}
+
 const normalizeAppSettingsResponse = (value: unknown): AppSettings => {
   const data = value && typeof value === 'object'
     ? value as AppSettingsResponse
@@ -166,6 +272,13 @@ const normalizeAppSettingsResponse = (value: unknown): AppSettings => {
     intensityStopL3: data?.heatmap_intensity_stop_l3,
   })
   const normalizedHomeProviderTabs = normalizeHomeProviderTabs(data?.home_provider_tabs)
+  const normalizedProviderQuotaQueryPresetCodes = normalizeProviderQuotaQueryPresetCodes(
+    data?.provider_quota_query_preset_codes,
+  )
+  const routingEnabled = data?.claude_model_routing_enabled === true
+  const mergeStrategy: ClaudeModelMetadataMergeStrategy = data?.claude_model_metadata_merge_strategy === 'conservative'
+    ? 'conservative'
+    : 'aggressive'
   return {
     ...DEFAULT_SETTINGS,
     ...data,
@@ -180,6 +293,9 @@ const normalizeAppSettingsResponse = (value: unknown): AppSettings => {
     heatmap_intensity_stop_l2: normalizedHeatmapDisplay.intensityStopL2,
     heatmap_intensity_stop_l3: normalizedHeatmapDisplay.intensityStopL3,
     home_provider_tabs: normalizedHomeProviderTabs,
+    claude_model_routing_enabled: routingEnabled,
+    claude_model_aggregation_enabled: routingEnabled && data?.claude_model_aggregation_enabled === true,
+    claude_model_metadata_merge_strategy: mergeStrategy,
     budget_quota_used_adjustments: normalizeBudgetQuotaAdjustments(
       data?.budget_quota_used_adjustments,
       {
@@ -213,6 +329,11 @@ const normalizeAppSettingsResponse = (value: unknown): AppSettings => {
       refreshMonthDay: data?.budget_refresh_month_day_codex,
     }),
     provider_concurrency_limits: normalizeBooleanMap(data?.provider_concurrency_limits),
+    provider_quota_query_preset_codes: normalizedProviderQuotaQueryPresetCodes,
+    provider_quota_query_presets: normalizeProviderQuotaQueryPresetGroups(
+      data?.provider_quota_query_presets,
+      normalizedProviderQuotaQueryPresetCodes,
+    ),
   }
 }
 
@@ -239,6 +360,10 @@ const serializeAppSettings = (settings: AppSettings) => {
 
   return {
     ...settings,
+    claude_model_aggregation_enabled:
+      settings.claude_model_routing_enabled && settings.claude_model_aggregation_enabled,
+    claude_model_metadata_merge_strategy:
+      settings.claude_model_metadata_merge_strategy === 'conservative' ? 'conservative' : 'aggressive',
     budget_total: budgetLegacy.total,
     budget_used_adjustment: budgetLegacy.adjustment,
     budget_cycle_enabled: budgetLegacy.cycleEnabled,
@@ -257,6 +382,12 @@ const serializeAppSettings = (settings: AppSettings) => {
     budget_refresh_month_day_codex: budgetLegacyCodex.refreshMonthDay,
     home_provider_tabs: normalizeHomeProviderTabs(settings.home_provider_tabs),
     provider_concurrency_limits: normalizeBooleanMap(settings.provider_concurrency_limits),
+    provider_quota_query_preset_codes: normalizeProviderQuotaQueryPresetCodes(
+      settings.provider_quota_query_preset_codes,
+    ),
+    provider_quota_query_presets: normalizeProviderQuotaQueryPresetGroups(
+      settings.provider_quota_query_presets,
+    ),
     budget_quota_used_adjustments_codex: serializeBudgetQuotaAdjustments(settings.budget_quota_used_adjustments_codex),
     budget_quota_settings_codex: serializeBudgetQuotaSettings(settings.budget_quota_settings_codex),
   }
