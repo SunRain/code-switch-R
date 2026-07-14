@@ -63,30 +63,111 @@ safe_remove_extracted_tooling() {
   esac
 }
 
-download_if_missing() {
+download_file() {
   local url="$1"
   local target="$2"
-
-  if [ -f "$target" ]; then
-    chmod 0755 "$target"
-    return
-  fi
+  local validator="${3:-}"
+  local temporary="${target}.download"
 
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" -o "$target"
+    if ! curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --continue-at - "$url" -o "$temporary"; then
+      printf 'Failed to download %s\n' "$url" >&2
+      return 1
+    fi
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$target" "$url"
+    if ! wget -q --continue -O "$temporary" "$url"; then
+      printf 'Failed to download %s\n' "$url" >&2
+      return 1
+    fi
   else
     printf 'curl or wget is required to download %s\n' "$url" >&2
     return 1
   fi
 
-  chmod 0755 "$target"
+  chmod 0755 "$temporary"
+  if [ -n "$validator" ] && ! "$validator" "$temporary"; then
+    printf 'Downloaded file failed its integrity check: %s\n' "$target" >&2
+    : > "$temporary"
+    return 1
+  fi
+
+  mv -f "$temporary" "$target"
+}
+
+download_if_missing() {
+  local url="$1"
+  local target="$2"
+
+  if [ -s "$target" ]; then
+    chmod 0755 "$target"
+    return
+  fi
+
+  download_file "$url" "$target"
+}
+
+appimage_is_valid() {
+  local image="$1"
+
+  [ -x "$image" ] && python3 - "$image" <<'PY'
+import subprocess
+import sys
+
+result = subprocess.run(
+    [sys.argv[1], "--appimage-offset"],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    check=False,
+)
+raise SystemExit(result.returncode)
+PY
+}
+
+download_appimage() {
+  local url="$1"
+  local target="$2"
+
+  if appimage_is_valid "$target"; then
+    return
+  fi
+
+  if [ -e "$target" ]; then
+    printf 'Cached AppImage is invalid, downloading a fresh copy: %s\n' "$target" >&2
+  fi
+
+  download_file "$url" "$target" appimage_is_valid
+}
+
+detect_webkit_helper_dir() {
+  local binary="$1"
+  local line
+  local library_name
+  local library_path
+  local helper_dir
+
+  while IFS= read -r line; do
+    if [[ "$line" =~ (libwebkit2?gtk-[0-9.]+\.so[^[:space:]]*)[[:space:]]*=\>[[:space:]]*([^[:space:]]+) ]]; then
+      library_name="${BASH_REMATCH[1]%%.so*}"
+      library_path="${BASH_REMATCH[2]}"
+      helper_dir="$(dirname "$library_path")/${library_name#lib}"
+      if [ -d "$helper_dir" ]; then
+        printf '%s' "$helper_dir"
+        return
+      fi
+    fi
+  done < <(ldd "$binary")
+
+  printf 'Unable to determine the WebKit helper directory from %s\n' "$binary" >&2
+  return 1
 }
 
 copy_webkit_helpers() {
-  local app_dir="$1"
+  local binary="$1"
+  local app_dir="$2"
   local found_count=0
+  local helper_dir
+
+  helper_dir="$(detect_webkit_helper_dir "$binary")"
 
   while IFS= read -r -d '' file; do
     local relative="${file#/}"
@@ -94,10 +175,10 @@ copy_webkit_helpers() {
     mkdir -p "$target_dir"
     cp -a "$file" "$target_dir/"
     found_count=$((found_count + 1))
-  done < <(find "/usr" -type f \( -name "WebKitWebProcess" -o -name "WebKitNetworkProcess" -o -name "libwebkit2gtkinjectedbundle.so" \) -print0)
+  done < <(find "$helper_dir" -type f \( -name "WebKitWebProcess" -o -name "WebKitNetworkProcess" -o -name "libwebkit2gtkinjectedbundle.so" \) -print0)
 
   if [ "$found_count" -eq 0 ]; then
-    printf 'No WebKit helper files were found under /usr\n' >&2
+    printf 'No WebKit helper files were found under %s\n' "$helper_dir" >&2
     return 1
   fi
 }
@@ -214,11 +295,11 @@ create_appimage() {
   ln -s ".DirIcon" "$app_dir/$(basename "$ICON")"
   cp "$DESKTOP_FILE" "$app_dir/"
 
-  download_if_missing "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$arch.AppImage" "$linuxdeploy"
+  download_appimage "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$arch.AppImage" "$linuxdeploy"
   download_if_missing "https://github.com/AppImage/AppImageKit/releases/download/continuous/AppRun-$arch" "$app_run"
   download_if_missing "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$arch" "$runtime_file"
 
-  copy_webkit_helpers "$app_dir"
+  copy_webkit_helpers "$app_dir/usr/bin/$APP_NAME" "$app_dir"
 
   module_plugin="$(go env GOMODCACHE)/github.com/wailsapp/wails/v3@v3.0.0-alpha.38/internal/commands/linuxdeploy-plugin-gtk.sh"
   if [ ! -f "$module_plugin" ]; then
@@ -239,13 +320,11 @@ create_appimage() {
     env NO_STRIP=1 DEPLOY_GTK_VERSION="$gtk_version" LD_GTK_LIBRARY_PATH="$gtk_lib_path" "$linuxdeploy" --appimage-extract-and-run --appdir "$app_dir" --desktop-file "$DESKTOP_FILE" --icon-file "$LINUXDEPLOY_ICON" --plugin gtk
   )
 
-  if [ ! -x "$appimagetool" ]; then
-    safe_remove_extracted_tooling "$extracted_tooling"
-    (
-      cd "$BUILD_DIR"
-      "$linuxdeploy" --appimage-extract >/dev/null
-    )
-  fi
+  safe_remove_extracted_tooling "$extracted_tooling"
+  (
+    cd "$BUILD_DIR"
+    "$linuxdeploy" --appimage-extract >/dev/null
+  )
   if [ ! -x "$appimagetool" ]; then
     printf 'appimagetool was not found after extracting linuxdeploy: %s\n' "$appimagetool" >&2
     return 1
