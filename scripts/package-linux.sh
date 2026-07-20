@@ -306,7 +306,8 @@ create_appimage() {
     printf 'Wails GTK plugin not found: %s\n' "$module_plugin" >&2
     return 1
   fi
-  cp "$module_plugin" "$plugin"
+  cp -f "$module_plugin" "$plugin"
+  chmod 0755 "$plugin"
   patch_gtk_plugin "$plugin"
 
   gtk_version="$(detect_gtk_version "$app_dir/usr/bin/$APP_NAME")"
