@@ -2,11 +2,122 @@ package services
 
 import (
 	"encoding/json"
+	"os"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/daodao97/xgo/xdb"
 )
+
+func TestProviderServiceSnapshotSaveAndExternalRefresh(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	service := NewProviderService()
+	defer service.Stop()
+	if err := service.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	initial := []Provider{{ID: 1, Name: "Initial", APIURL: "https://example.com", APIKey: "key", Enabled: true}}
+	if err := service.SaveProviders("claude", initial); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := service.LoadProviders("claude")
+	if err != nil || len(loaded) != 1 || loaded[0].Name != "Initial" {
+		t.Fatalf("保存后快照未立即生效: %#v, %v", loaded, err)
+	}
+
+	path, err := providerFilePath("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"providers":`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	loaded, err = service.LoadProviders("claude")
+	if err != nil || len(loaded) != 1 || loaded[0].Name != "Initial" {
+		t.Fatalf("无效外部配置不应覆盖有效快照: %#v, %v", loaded, err)
+	}
+
+	updated := providerEnvelope{Providers: []Provider{{ID: 2, Name: "External", APIURL: "https://example.com", APIKey: "key", Enabled: true}}}
+	data, err := json.Marshal(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		loaded, err = service.LoadProviders("claude")
+		if err == nil && len(loaded) == 1 && loaded[0].Name == "External" {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("外部配置未在一秒轮询周期内生效: %#v, %v", loaded, err)
+}
+
+func TestProviderServiceSnapshotDoesNotShareMutableFields(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	service := NewProviderService()
+	defer service.Stop()
+
+	providers := []Provider{{
+		ID:                           1,
+		Name:                         "Isolated",
+		APIURL:                       "https://example.com",
+		APIKey:                       "key",
+		Enabled:                      true,
+		SupportedModels:              map[string]bool{"claude-opus-4": true},
+		ModelMapping:                 map[string]string{"claude-*": "vendor-*"},
+		ModelMappingDisabled:         map[string]bool{"claude-*": true},
+		ModelMappingReasoningEfforts: map[string]string{"claude-*": "high"},
+		ModelMappingSupports1M:       map[string]bool{"claude-*": true},
+		ModelPassthroughPatterns:     []string{"glm-*"},
+		RequestBodyOverrides: map[string]interface{}{
+			"metadata": map[string]interface{}{"region": "a"},
+		},
+		AvailabilityConfig: &AvailabilityConfig{TestModel: "claude-opus-4"},
+	}}
+	if err := service.SaveProviders("claude", providers); err != nil {
+		t.Fatal(err)
+	}
+
+	providers[0].SupportedModels["claude-opus-4"] = false
+	providers[0].ModelMapping["claude-*"] = "changed-*"
+	providers[0].ModelMappingDisabled["claude-*"] = false
+	providers[0].ModelMappingReasoningEfforts["claude-*"] = "low"
+	providers[0].ModelMappingSupports1M["claude-*"] = false
+	providers[0].ModelPassthroughPatterns[0] = "changed-*"
+	providers[0].RequestBodyOverrides["metadata"].(map[string]interface{})["region"] = "b"
+	providers[0].AvailabilityConfig.TestModel = "changed"
+
+	loaded, err := service.LoadProviders("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded[0].SupportedModels["claude-opus-4"] || loaded[0].ModelMapping["claude-*"] != "vendor-*" || !loaded[0].ModelMappingDisabled["claude-*"] || loaded[0].ModelMappingReasoningEfforts["claude-*"] != "high" || !loaded[0].ModelMappingSupports1M["claude-*"] || loaded[0].ModelPassthroughPatterns[0] != "glm-*" {
+		t.Fatalf("保存参数修改污染供应商快照: %#v", loaded[0])
+	}
+	if loaded[0].RequestBodyOverrides["metadata"].(map[string]interface{})["region"] != "a" || loaded[0].AvailabilityConfig.TestModel != "claude-opus-4" {
+		t.Fatalf("嵌套字段修改污染供应商快照: %#v", loaded[0])
+	}
+
+	loaded[0].SupportedModels["claude-opus-4"] = false
+	loaded[0].ModelMappingDisabled["claude-*"] = false
+	loaded[0].ModelMappingReasoningEfforts["claude-*"] = "max"
+	loaded[0].ModelMappingSupports1M["claude-*"] = false
+	loaded[0].RequestBodyOverrides["metadata"].(map[string]interface{})["region"] = "c"
+	loadedAgain, err := service.LoadProviders("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loadedAgain[0].SupportedModels["claude-opus-4"] || !loadedAgain[0].ModelMappingDisabled["claude-*"] || loadedAgain[0].ModelMappingReasoningEfforts["claude-*"] != "high" || !loadedAgain[0].ModelMappingSupports1M["claude-*"] || loadedAgain[0].RequestBodyOverrides["metadata"].(map[string]interface{})["region"] != "a" {
+		t.Fatalf("读取结果修改污染供应商快照: %#v", loadedAgain[0])
+	}
+}
 
 // ==================== 通配符匹配测试 ====================
 
@@ -443,6 +554,103 @@ func TestProvider_GetEffectiveModel(t *testing.T) {
 	}
 }
 
+func TestProviderResolveModelMappingDetailPreservesSelectedRule(t *testing.T) {
+	provider := Provider{
+		ModelMapping: map[string]string{
+			"claude-*":        "vendor-*",
+			"claude-opus-*":   "vendor-opus-*",
+			"claude-opus-4.8": "vendor-opus-exact",
+		},
+		ModelMappingReasoningEfforts: map[string]string{
+			"claude-opus-*":   "high",
+			"claude-opus-4.8": "xhigh",
+		},
+		ModelMappingSupports1M: map[string]bool{
+			"claude-opus-*":   true,
+			"claude-opus-4.8": true,
+		},
+	}
+
+	exact := provider.resolveModelMappingDetail("claude-opus-4.8")
+	if !exact.Matched || exact.Pattern != "claude-opus-4.8" || exact.TargetPattern != "vendor-opus-exact" || exact.MappedModel != "vendor-opus-exact" || exact.ReasoningEffort != "xhigh" || !exact.Supports1M {
+		t.Fatalf("精确映射详情错误: %#v", exact)
+	}
+
+	wildcard := provider.resolveModelMappingDetail("claude-opus-5")
+	if !wildcard.Matched || wildcard.Pattern != "claude-opus-*" || wildcard.TargetPattern != "vendor-opus-*" || wildcard.MappedModel != "vendor-opus-5" || wildcard.ReasoningEffort != "high" || !wildcard.Supports1M {
+		t.Fatalf("通配符映射详情错误: %#v", wildcard)
+	}
+
+	miss := provider.resolveModelMappingDetail("gpt-5")
+	if miss.Matched || miss.MappedModel != "gpt-5" || miss.Pattern != "" || miss.TargetPattern != "" {
+		t.Fatalf("未命中映射详情错误: %#v", miss)
+	}
+}
+
+func TestProviderResolveModelMappingSkipsDisabledRules(t *testing.T) {
+	provider := Provider{
+		ModelMapping: map[string]string{
+			"claude-opus-4.8": "vendor-exact",
+			"claude-*":        "vendor-*",
+		},
+		ModelMappingDisabled: map[string]bool{
+			"claude-opus-4.8": true,
+		},
+		ModelMappingReasoningEfforts: map[string]string{
+			"claude-opus-4.8": "xhigh",
+			"claude-*":        "high",
+		},
+	}
+
+	detail := provider.resolveModelMappingDetail("claude-opus-4.8")
+	if !detail.Matched || detail.Pattern != "claude-*" || detail.MappedModel != "vendor-opus-4.8" || detail.ReasoningEffort != "high" {
+		t.Fatalf("关闭精确规则后应回退到开启的通配符规则: %#v", detail)
+	}
+}
+
+func TestProviderAllModelMappingsDisabledStillUsesMissPolicy(t *testing.T) {
+	provider := Provider{
+		ModelMapping:         map[string]string{"claude-*": "vendor-*"},
+		ModelMappingDisabled: map[string]bool{"claude-*": true},
+	}
+	if provider.IsModelSupported("claude-opus-4.8") {
+		t.Fatal("全部映射关闭且未命中策略为 block 时不应支持请求模型")
+	}
+
+	provider.ModelMappingMissPolicy = ModelMappingMissPolicyPassthrough
+	if !provider.IsModelSupported("claude-opus-4.8") {
+		t.Fatal("全部映射关闭且未命中策略为 passthrough 时应支持原样透传")
+	}
+}
+
+func TestNormalizeModelMappingDisabledDropsStaleEntries(t *testing.T) {
+	normalized := normalizeModelMappingDisabled(map[string]bool{
+		"claude-*": true,
+		"gpt-*":    false,
+		"orphan":   true,
+	}, map[string]string{
+		"claude-*": "vendor-*",
+		"gpt-*":    "openai-*",
+	})
+	if len(normalized) != 1 || !normalized["claude-*"] {
+		t.Fatalf("关闭状态归一化错误: %#v", normalized)
+	}
+}
+
+func TestNormalizeModelMappingSupports1MDropsDisabledAndStaleEntries(t *testing.T) {
+	normalized := normalizeModelMappingSupports1M(map[string]bool{
+		"claude-*": true,
+		"gpt-*":    false,
+		"orphan":   true,
+	}, map[string]string{
+		"claude-*": "vendor-*",
+		"gpt-*":    "openai-*",
+	})
+	if len(normalized) != 1 || !normalized["claude-*"] {
+		t.Fatalf("1M 状态归一化错误: %#v", normalized)
+	}
+}
+
 // ==================== ValidateConfiguration 测试 ====================
 
 func TestProvider_ValidateConfiguration(t *testing.T) {
@@ -490,6 +698,19 @@ func TestProvider_ValidateConfiguration(t *testing.T) {
 				Name: "test-provider",
 				ModelMapping: map[string]string{
 					"external": "internal",
+				},
+			},
+			expectErrors: false,
+		},
+
+		{
+			name: "允许-关闭规则目标不在白名单",
+			provider: Provider{
+				Name:            "test-provider",
+				SupportedModels: map[string]bool{"model-a": true},
+				ModelMapping:    map[string]string{"external": "model-b"},
+				ModelMappingDisabled: map[string]bool{
+					"external": true,
 				},
 			},
 			expectErrors: false,

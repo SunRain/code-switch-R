@@ -5,6 +5,7 @@ export type LogDateFilterType = 'all' | 'today' | 'year' | 'month' | 'day' | 'ra
 export type LogsFiltersState = {
   platform: LogPlatform | ''
   provider: string
+  model: string
   dateType: LogDateFilterType
   year: string
   month: string
@@ -19,6 +20,8 @@ export type LogProviderOption = {
   providerId?: string
   providerName: string
 }
+
+export type LogsDataTab = 'requests' | 'providers' | 'models'
 
 export type LogsSummaryCardTone = 'blue' | 'purple' | 'amber' | 'green'
 
@@ -111,7 +114,7 @@ export type TooltipPlacement = 'above' | 'below'
 
 export type LogInfoTooltipTone = 'muted' | 'source-provider-api' | 'source-builtin' | 'source-none'
 
-export type LogInfoTooltipVariant = 'model' | 'verify'
+export type LogInfoTooltipVariant = 'model' | 'verify' | 'stream'
 
 export type LogInfoTooltipRow = {
   key: string

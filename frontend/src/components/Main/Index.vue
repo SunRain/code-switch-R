@@ -133,6 +133,7 @@
         :platform="concurrencyDetailsModalPlatform"
         :status="concurrencyDetailsModalStatus"
         :resolved-theme="resolvedTheme"
+        :show-model-route-details="concurrencyDetailsModalPlatform === 'claude' && claudeModelRoutingEnabled"
         @close="closeConcurrencyDetails"
       />
 
@@ -143,6 +144,7 @@
         :card="providerModalState.card"
         :cards="cards[providerModalState.tabId] ?? []"
         :active-proxy-state="activeProxyState"
+        :persist-model-mapping-rule-enabled="persistModelMappingRuleEnabled"
         @close="closeProviderModal"
         @submit="submitProviderModal"
         @submit-and-apply="submitAndApplyProviderModal"
@@ -473,6 +475,7 @@ const {
   confirmRemove,
   handleDuplicate,
   handleProviderEnabledChange,
+  persistModelMappingRuleEnabled,
 } = useProviderForm({
   initialTab: activeTab.value,
   t,
@@ -576,6 +579,7 @@ const {
   showHeatmap,
   showHomeTitle,
   enableRoundRobin,
+  claudeModelRoutingEnabled,
   heatmapGranularity,
   heatmapDisplaySettings,
   showFirstRunPrompt,

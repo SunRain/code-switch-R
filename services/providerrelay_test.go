@@ -1,20 +1,39 @@
 package services
 
 import (
+	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/daodao97/xgo/xdb"
+	"github.com/daodao97/xgo/xrequest"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
+
+type blockingGinResponseWriter struct {
+	gin.ResponseWriter
+	entered chan time.Time
+	release chan struct{}
+}
+
+func (writer *blockingGinResponseWriter) Write(data []byte) (int, error) {
+	writer.entered <- time.Now()
+	<-writer.release
+	return writer.ResponseWriter.Write(data)
+}
 
 // ==================== ReplaceModelInRequestBody 测试 ====================
 
@@ -321,6 +340,676 @@ func TestRequestBodyOverridesOverrideMappedModel(t *testing.T) {
 	}
 	if gjson.GetBytes(modifiedBody, "metadata.route").String() != "vendor-a" {
 		t.Fatalf("metadata.route = %q, 期望 %q", gjson.GetBytes(modifiedBody, "metadata.route").String(), "vendor-a")
+	}
+}
+
+func TestBuildProviderRequestPlanCapturesCompleteModelRoute(t *testing.T) {
+	provider := Provider{
+		ModelMapping: map[string]string{
+			"claude-opus-*": "vendor-opus-*",
+		},
+		ModelMappingSupports1M: map[string]bool{
+			"claude-opus-*": true,
+		},
+		RequestBodyOverrides: map[string]interface{}{
+			"model": "forced-opus-model",
+		},
+	}
+	plan, err := buildProviderRequestPlan(
+		provider,
+		[]byte(`{"model":"claude-opus-4.8","messages":[]}`),
+		"/v1/messages",
+		"claude-opus-4.8",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.ModelRouteCaptured {
+		t.Fatalf("模型路由详情应标记为已记录")
+	}
+	if plan.ModelMappingPattern != "claude-opus-*" || plan.ModelMappingTarget != "vendor-opus-*" {
+		t.Fatalf("模型映射规则错误: %#v", plan)
+	}
+	if !plan.ModelMappingSupports1M {
+		t.Fatalf("模型映射应声明支持 1M: %#v", plan)
+	}
+	if plan.MappedModel != "vendor-opus-4.8" || plan.ModelOverride != "forced-opus-model" || plan.EffectiveModel != "forced-opus-model" {
+		t.Fatalf("模型改写链错误: %#v", plan)
+	}
+}
+
+func TestApplyModelMappingOneMHeader(t *testing.T) {
+	tests := []struct {
+		name      string
+		headers   map[string]string
+		kind      string
+		apiFormat string
+		enabled   bool
+		expected  string
+	}{
+		{
+			name:      "原生 Anthropic 合并现有 beta",
+			headers:   map[string]string{"Anthropic-Beta": "claude-code-20250219"},
+			kind:      "claude",
+			apiFormat: claudeAPIFormatAnthropic,
+			enabled:   true,
+			expected:  "claude-code-20250219,context-1m-2025-08-07",
+		},
+		{
+			name:      "已有 1M beta 时不重复",
+			headers:   map[string]string{"anthropic-beta": "claude-code-20250219, context-1m-2025-08-07"},
+			kind:      "claude",
+			apiFormat: claudeAPIFormatAnthropic,
+			enabled:   true,
+			expected:  "claude-code-20250219, context-1m-2025-08-07",
+		},
+		{
+			name:      "OpenAI 格式不注入",
+			headers:   map[string]string{},
+			kind:      "claude",
+			apiFormat: claudeAPIFormatOpenAIChat,
+			enabled:   true,
+			expected:  "",
+		},
+		{
+			name:      "未声明时不注入",
+			headers:   map[string]string{},
+			kind:      "claude",
+			apiFormat: claudeAPIFormatAnthropic,
+			enabled:   false,
+			expected:  "",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			applyModelMappingOneMHeader(test.headers, test.kind, test.apiFormat, test.enabled)
+			if actual := getHeaderValueCaseInsensitive(test.headers, "anthropic-beta"); actual != test.expected {
+				t.Fatalf("anthropic-beta = %q, 期望 %q", actual, test.expected)
+			}
+		})
+	}
+}
+
+func TestBuildProviderRequestPlanAppliesModelMappingReasoningEffort(t *testing.T) {
+	tests := []struct {
+		name           string
+		provider       Provider
+		body           string
+		endpoint       string
+		requestedModel string
+		effortPath     string
+		wantEffort     string
+		wantSource     string
+	}{
+		{
+			name: "anthropic-thinking-enabled",
+			provider: Provider{
+				ModelMapping:                 map[string]string{"claude-*": "vendor-*"},
+				ModelMappingReasoningEfforts: map[string]string{"claude-*": "high"},
+			},
+			body:           `{"model":"claude-opus-4.8","thinking":{"type":"adaptive"},"messages":[]}`,
+			endpoint:       "/v1/messages",
+			requestedModel: "claude-opus-4.8",
+			effortPath:     "output_config.effort",
+			wantEffort:     "high",
+			wantSource:     reasoningEffortSourceModelMapping,
+		},
+		{
+			name: "anthropic-existing-effort-without-thinking",
+			provider: Provider{
+				ModelMapping:                 map[string]string{"claude-*": "vendor-*"},
+				ModelMappingReasoningEfforts: map[string]string{"claude-*": "xhigh"},
+			},
+			body:           `{"model":"claude-opus-4.8","output_config":{"effort":"low"},"messages":[]}`,
+			endpoint:       "/v1/messages",
+			requestedModel: "claude-opus-4.8",
+			effortPath:     "output_config.effort",
+			wantEffort:     "xhigh",
+			wantSource:     reasoningEffortSourceModelMapping,
+		},
+		{
+			name: "anthropic-does-not-enable-thinking",
+			provider: Provider{
+				ModelMapping:                 map[string]string{"claude-*": "vendor-*"},
+				ModelMappingReasoningEfforts: map[string]string{"claude-*": "high"},
+			},
+			body:           `{"model":"claude-opus-4.8","messages":[]}`,
+			endpoint:       "/v1/messages",
+			requestedModel: "claude-opus-4.8",
+			effortPath:     "output_config.effort",
+			wantSource:     "",
+		},
+		{
+			name: "openai-chat-max-normalized",
+			provider: Provider{
+				APIFormat:                    claudeAPIFormatOpenAIChat,
+				ModelMapping:                 map[string]string{"claude-*": "vendor-*"},
+				ModelMappingReasoningEfforts: map[string]string{"claude-*": "max"},
+			},
+			body:           `{"model":"claude-opus-4.8","thinking":{"type":"enabled","budget_tokens":8000},"messages":[]}`,
+			endpoint:       "/v1/messages",
+			requestedModel: "claude-opus-4.8",
+			effortPath:     "reasoning_effort",
+			wantEffort:     "xhigh",
+			wantSource:     reasoningEffortSourceModelMapping,
+		},
+		{
+			name: "openai-responses-custom-effort",
+			provider: Provider{
+				APIFormat:                    claudeAPIFormatOpenAIResponse,
+				ModelMapping:                 map[string]string{"claude-*": "vendor-*"},
+				ModelMappingReasoningEfforts: map[string]string{"claude-*": "vendor-ultra"},
+			},
+			body:           `{"model":"claude-opus-4.8","thinking":{"type":"adaptive"},"messages":[]}`,
+			endpoint:       "/v1/messages",
+			requestedModel: "claude-opus-4.8",
+			effortPath:     "reasoning.effort",
+			wantEffort:     "vendor-ultra",
+			wantSource:     reasoningEffortSourceModelMapping,
+		},
+		{
+			name: "codex-responses-existing-effort",
+			provider: Provider{
+				ModelMapping:                 map[string]string{"gpt-*": "vendor-*"},
+				ModelMappingReasoningEfforts: map[string]string{"gpt-*": "max"},
+				RequestBodyOverrides: map[string]interface{}{
+					"reasoning": map[string]interface{}{"effort": "medium"},
+				},
+			},
+			body:           `{"model":"gpt-5.4","reasoning":{"effort":"low"},"input":[]}`,
+			endpoint:       "/responses",
+			requestedModel: "gpt-5.4",
+			effortPath:     "reasoning.effort",
+			wantEffort:     "xhigh",
+			wantSource:     reasoningEffortSourceModelMapping,
+		},
+		{
+			name: "codex-responses-minimal-effort",
+			provider: Provider{
+				ModelMapping:                 map[string]string{"gpt-*": "vendor-*"},
+				ModelMappingReasoningEfforts: map[string]string{"gpt-*": "minimal"},
+			},
+			body:           `{"model":"gpt-5.4","reasoning":{"effort":"minimal"},"input":[]}`,
+			endpoint:       "/responses",
+			requestedModel: "gpt-5.4",
+			effortPath:     "reasoning.effort",
+			wantEffort:     "minimal",
+			wantSource:     reasoningEffortSourceModelMapping,
+		},
+		{
+			name: "request-source",
+			provider: Provider{
+				ModelMapping: map[string]string{"gpt-*": "vendor-*"},
+			},
+			body:           `{"model":"gpt-5.4","reasoning":{"effort":"low"},"input":[]}`,
+			endpoint:       "/responses",
+			requestedModel: "gpt-5.4",
+			effortPath:     "reasoning.effort",
+			wantEffort:     "low",
+			wantSource:     reasoningEffortSourceRequest,
+		},
+		{
+			name: "request-body-override-source",
+			provider: Provider{
+				ModelMapping: map[string]string{"gpt-*": "vendor-*"},
+				RequestBodyOverrides: map[string]interface{}{
+					"reasoning": map[string]interface{}{"effort": "medium"},
+				},
+			},
+			body:           `{"model":"gpt-5.4","reasoning":{"effort":"low"},"input":[]}`,
+			endpoint:       "/responses",
+			requestedModel: "gpt-5.4",
+			effortPath:     "reasoning.effort",
+			wantEffort:     "medium",
+			wantSource:     reasoningEffortSourceRequestBodyOverride,
+		},
+		{
+			name: "thinking-budget-override-source",
+			provider: Provider{
+				ModelMapping: map[string]string{"claude-*": "vendor-*"},
+				RequestBodyOverrides: map[string]interface{}{
+					"thinking": map[string]interface{}{"budget_tokens": 20000},
+				},
+			},
+			body:           `{"model":"claude-opus-4.8","thinking":{"type":"enabled","budget_tokens":1000},"messages":[]}`,
+			endpoint:       "/v1/messages",
+			requestedModel: "claude-opus-4.8",
+			effortPath:     "thinking.budget_tokens",
+			wantEffort:     "20000",
+			wantSource:     reasoningEffortSourceRequestBodyOverride,
+		},
+		{
+			name: "lower-priority-thinking-override-does-not-own-source",
+			provider: Provider{
+				ModelMapping: map[string]string{"claude-*": "vendor-*"},
+				RequestBodyOverrides: map[string]interface{}{
+					"thinking": map[string]interface{}{"type": "adaptive"},
+				},
+			},
+			body:           `{"model":"claude-opus-4.8","output_config":{"effort":"low"},"messages":[]}`,
+			endpoint:       "/v1/messages",
+			requestedModel: "claude-opus-4.8",
+			effortPath:     "output_config.effort",
+			wantEffort:     "low",
+			wantSource:     reasoningEffortSourceRequest,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			plan, err := buildProviderRequestPlan(test.provider, []byte(test.body), test.endpoint, test.requestedModel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := gjson.GetBytes(plan.BodyBytes, test.effortPath).String(); got != test.wantEffort {
+				t.Fatalf("%s=%q，期望 %q，body=%s", test.effortPath, got, test.wantEffort, plan.BodyBytes)
+			}
+			if plan.Reasoning.Source != test.wantSource {
+				t.Fatalf("Reasoning.Source=%q，期望 %q", plan.Reasoning.Source, test.wantSource)
+			}
+			wantTargetPath := ""
+			if test.wantSource != "" {
+				wantTargetPath = test.effortPath
+			}
+			if plan.Reasoning.TargetPath != wantTargetPath {
+				t.Fatalf("Reasoning.TargetPath=%q，期望 %q", plan.Reasoning.TargetPath, wantTargetPath)
+			}
+			wantModelMappingApplied := test.wantSource == reasoningEffortSourceModelMapping
+			if plan.Reasoning.ModelMappingApplied != wantModelMappingApplied {
+				t.Fatalf("Reasoning.ModelMappingApplied=%t，期望 %t", plan.Reasoning.ModelMappingApplied, wantModelMappingApplied)
+			}
+		})
+	}
+}
+
+func TestBuildProviderRequestPlanCapturesConnectionParameters(t *testing.T) {
+	provider := Provider{
+		APIFormat:                    claudeAPIFormatOpenAIResponse,
+		ModelMapping:                 map[string]string{"claude-*": "vendor-*"},
+		ModelMappingReasoningEfforts: map[string]string{"claude-*": "high"},
+		RequestBodyOverrides: map[string]interface{}{
+			"max_tokens": 32768,
+		},
+	}
+	plan, err := buildProviderRequestPlan(
+		provider,
+		[]byte(`{"model":"claude-opus-4.8","thinking":{"type":"adaptive"},"max_tokens":16384,"messages":[]}`),
+		"/v1/messages",
+		"claude-opus-4.8",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reasoning := providerRequestParameterByKey(plan.Parameters, providerRequestParameterReasoningEffort)
+	if reasoning.RequestedValue != "xhigh" || reasoning.ActualValue != "high" || reasoning.Source != reasoningEffortSourceModelMapping {
+		t.Fatalf("思考强度参数快照错误: %#v", reasoning)
+	}
+	maxOutput := providerRequestParameterByKey(plan.Parameters, providerRequestParameterMaxOutputTokens)
+	if maxOutput.RequestedValue != "16384" || maxOutput.ActualValue != "32768" || maxOutput.Source != reasoningEffortSourceRequestBodyOverride {
+		t.Fatalf("最大输出参数快照错误: %#v", maxOutput)
+	}
+}
+
+func TestBuildProviderRequestPlanKeepsRequestSourceAcrossProtocolTransform(t *testing.T) {
+	plan, err := buildProviderRequestPlan(
+		Provider{APIFormat: claudeAPIFormatOpenAIResponse},
+		[]byte(`{"model":"claude-opus-4.8","max_tokens":4096,"messages":[]}`),
+		"/v1/messages",
+		"claude-opus-4.8",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	maxOutput := providerRequestParameterByKey(plan.Parameters, providerRequestParameterMaxOutputTokens)
+	if maxOutput.RequestedValue != "4096" || maxOutput.ActualValue != "4096" || maxOutput.Source != reasoningEffortSourceRequest {
+		t.Fatalf("协议转换不应改变最大输出来源: %#v", maxOutput)
+	}
+}
+
+func TestBuildProviderRequestPlanUsesActualProtocolForMaxOutput(t *testing.T) {
+	plan, err := buildProviderRequestPlan(
+		Provider{
+			RequestBodyOverrides: map[string]interface{}{
+				"max_output_tokens": 8192,
+			},
+		},
+		[]byte(`{"model":"claude-opus-4.8","max_tokens":4096,"messages":[]}`),
+		"/v1/messages",
+		"claude-opus-4.8",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	maxOutput := providerRequestParameterByKey(plan.Parameters, providerRequestParameterMaxOutputTokens)
+	if maxOutput.RequestedValue != "4096" || maxOutput.ActualValue != "4096" || maxOutput.Source != reasoningEffortSourceRequest {
+		t.Fatalf("实际 Anthropic 协议应选择 max_tokens: %#v", maxOutput)
+	}
+}
+
+func TestRequestMaxOutputMetadataSupportsProtocolAliases(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		protocol string
+		want     string
+	}{
+		{name: "anthropic", body: `{"max_tokens":4096}`, protocol: providerRequestProtocolAnthropic, want: "4096"},
+		{name: "openai-responses", body: `{"max_output_tokens":8192}`, protocol: providerRequestProtocolOpenAIResponses, want: "8192"},
+		{name: "openai-chat", body: `{"max_completion_tokens":12288}`, protocol: providerRequestProtocolOpenAIChat, want: "12288"},
+		{name: "gemini", body: `{"generationConfig":{"maxOutputTokens":16384}}`, protocol: providerRequestProtocolGemini, want: "16384"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := requestMaxOutputMetadata([]byte(test.body), test.protocol).Value; got != test.want {
+				t.Fatalf("max output=%q，期望 %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestBuildGeminiRequestParametersCapturesMaxOutputOverride(t *testing.T) {
+	originalBody := []byte(`{"generationConfig":{"thinkingConfig":{"thinkingLevel":"low"},"maxOutputTokens":8192}}`)
+	actualBody := []byte(`{"generationConfig":{"thinkingConfig":{"thinkingLevel":"high"},"maxOutputTokens":16384}}`)
+	overrides := map[string]interface{}{
+		"generationConfig": map[string]interface{}{
+			"maxOutputTokens": 16384,
+		},
+	}
+	parameters := buildProviderRequestParameters(
+		originalBody,
+		actualBody,
+		"gemini-2.5-pro",
+		providerRequestReasoningMetadata{Effort: "high", Source: reasoningEffortSourceRequestBodyOverride},
+		requestBodyOverridesMaxOutput(originalBody, actualBody, overrides, providerRequestProtocolGemini),
+		providerRequestProtocolGemini,
+		providerRequestProtocolGemini,
+	)
+
+	reasoning := providerRequestParameterByKey(parameters, providerRequestParameterReasoningEffort)
+	if reasoning.RequestedValue != "low" || reasoning.ActualValue != "high" || reasoning.Source != reasoningEffortSourceRequestBodyOverride {
+		t.Fatalf("Gemini 思考强度参数错误: %#v", reasoning)
+	}
+	maxOutput := providerRequestParameterByKey(parameters, providerRequestParameterMaxOutputTokens)
+	if maxOutput.RequestedValue != "8192" || maxOutput.ActualValue != "16384" || maxOutput.Source != reasoningEffortSourceRequestBodyOverride {
+		t.Fatalf("Gemini 最大输出参数错误: %#v", maxOutput)
+	}
+}
+
+func providerRequestParameterByKey(parameters []ProviderConcurrencyRequestParameter, key string) ProviderConcurrencyRequestParameter {
+	for _, parameter := range parameters {
+		if parameter.Key == key {
+			return parameter
+		}
+	}
+	return ProviderConcurrencyRequestParameter{}
+}
+
+func TestBuildProviderRequestPlanDoesNotReinjectRememberedUnsupportedReasoning(t *testing.T) {
+	relay := NewProviderRelayService(nil, nil, nil, nil, nil, nil, "")
+	provider := Provider{
+		ID:                           7,
+		APIURL:                       "https://provider.example.com",
+		APIFormat:                    claudeAPIFormatOpenAIResponse,
+		ModelMapping:                 map[string]string{"claude-*": "vendor-*"},
+		ModelMappingReasoningEfforts: map[string]string{"claude-*": "high"},
+	}
+	effectiveEndpoint := resolveProviderEffectiveEndpoint("claude", provider, "/v1/messages")
+	relay.rememberUnsupportedOptionalParams(provider, effectiveEndpoint, []string{"reasoning"})
+
+	plan, err := relay.buildProviderRequestPlan(
+		provider,
+		[]byte(`{"model":"claude-opus-4.8","thinking":{"type":"adaptive"},"messages":[]}`),
+		"/v1/messages",
+		"claude-opus-4.8",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gjson.GetBytes(plan.BodyBytes, "reasoning").Exists() {
+		t.Fatalf("已记忆不支持 reasoning 后不应重新注入，body=%s", plan.BodyBytes)
+	}
+	if plan.Reasoning.Source != "" {
+		t.Fatalf("未发送思考强度时来源应为空，got=%q", plan.Reasoning.Source)
+	}
+	if plan.Reasoning.ModelMappingApplied {
+		t.Fatal("已清理模型映射强度时不应标记为已应用")
+	}
+}
+
+func TestBuildClaudeCompatibilityRetryPlanRefreshesReasoningMetadata(t *testing.T) {
+	plan := providerRequestPlan{
+		BodyBytes: []byte(`{"model":"vendor-opus","reasoning":{"effort":"high"},"input":[]}`),
+		Reasoning: providerRequestReasoningMetadata{
+			Effort:              "high",
+			Source:              reasoningEffortSourceModelMapping,
+			TargetPath:          "reasoning.effort",
+			ModelMappingApplied: true,
+		},
+		Parameters: []ProviderConcurrencyRequestParameter{
+			{
+				Key:            providerRequestParameterReasoningEffort,
+				RequestedValue: "xhigh",
+				ActualValue:    "high",
+				Source:         reasoningEffortSourceModelMapping,
+			},
+			{
+				Key:            providerRequestParameterMaxOutputTokens,
+				RequestedValue: "4096",
+				ActualValue:    "4096",
+				Source:         reasoningEffortSourceRequest,
+			},
+		},
+	}
+	retryPlan, _ := buildClaudeCompatibilityRetryPlan(plan, claudeCompatibilityRetry{
+		UnsupportedFields: []string{"reasoning"},
+	}, "claude-opus-4.8")
+
+	if gjson.GetBytes(retryPlan.BodyBytes, "reasoning").Exists() {
+		t.Fatalf("兼容重试应删除 reasoning，body=%s", retryPlan.BodyBytes)
+	}
+	if retryPlan.Reasoning.Source != "" {
+		t.Fatalf("兼容重试删除强度后来源应为空，got=%q", retryPlan.Reasoning.Source)
+	}
+	if retryPlan.Reasoning.ModelMappingApplied {
+		t.Fatal("兼容重试删除强度后不应标记为已应用")
+	}
+	reasoning := providerRequestParameterByKey(retryPlan.Parameters, providerRequestParameterReasoningEffort)
+	if reasoning.RequestedValue != "xhigh" || reasoning.ActualValue != "" || reasoning.Source != "" {
+		t.Fatalf("兼容重试后的思考强度参数错误: %#v", reasoning)
+	}
+	maxOutput := providerRequestParameterByKey(retryPlan.Parameters, providerRequestParameterMaxOutputTokens)
+	if maxOutput.RequestedValue != "4096" || maxOutput.ActualValue != "" || maxOutput.Source != "" {
+		t.Fatalf("请求体中不存在最大输出时应刷新为空: %#v", maxOutput)
+	}
+}
+
+func TestForwardRequestPersistsModelRouteDetails(t *testing.T) {
+	useIsolatedHomeDir(t)
+	gin.SetMode(gin.TestMode)
+	if err := InitDatabase(); err != nil {
+		t.Fatalf("初始化数据库失败: %v", err)
+	}
+	db, err := xdb.DB("default")
+	if err != nil {
+		t.Fatalf("获取数据库连接失败: %v", err)
+	}
+
+	previousLogQueue := GlobalDBQueueLogs
+	logQueue := NewDBWriteQueue(db, 32, true)
+	GlobalDBQueueLogs = logQueue
+	t.Cleanup(func() {
+		_ = logQueue.Shutdown(2 * time.Second)
+		GlobalDBQueueLogs = previousLogQueue
+	})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, readErr := io.ReadAll(request.Body)
+		if readErr != nil {
+			t.Errorf("读取上游请求失败: %v", readErr)
+		}
+		if got := gjson.GetBytes(body, "model").String(); got != "forced-opus-model" {
+			t.Errorf("上游实际模型 = %q, 期望 forced-opus-model", got)
+		}
+		if got := gjson.GetBytes(body, "output_config.effort").String(); got != "high" {
+			t.Errorf("上游思考强度 = %q, 期望 high", got)
+		}
+		if got := request.Header.Get("anthropic-beta"); got != "claude-code-20250219,context-1m-2025-08-07" {
+			t.Errorf("上游 anthropic-beta = %q", got)
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"id":"msg_route","type":"message","model":"forced-opus-model","content":[],"usage":{"input_tokens":1,"output_tokens":1}}`))
+	}))
+	defer upstream.Close()
+
+	provider := Provider{
+		ID:      88,
+		Name:    "Route Persistence",
+		APIURL:  upstream.URL,
+		APIKey:  "test-key",
+		Enabled: true,
+		ModelMapping: map[string]string{
+			"claude-opus-*": "vendor-opus-*",
+		},
+		ModelMappingReasoningEfforts: map[string]string{
+			"claude-opus-*": "high",
+		},
+		ModelMappingSupports1M: map[string]bool{
+			"claude-opus-*": true,
+		},
+		RequestBodyOverrides: map[string]interface{}{
+			"model": "forced-opus-model",
+		},
+	}
+	requestedModel := "claude-opus-4.8"
+	bodyBytes := []byte(`{"model":"claude-opus-4.8","thinking":{"type":"adaptive"},"messages":[],"stream":false}`)
+	relay := NewProviderRelayService(nil, nil, nil, nil, nil, nil, "")
+	plan, err := relay.buildProviderRequestPlan(provider, bodyBytes, "/v1/messages", requestedModel)
+	if err != nil {
+		t.Fatalf("构建请求计划失败: %v", err)
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(bodyBytes))
+	response := httptest.NewRecorder()
+	ginContext, _ := gin.CreateTestContext(response)
+	ginContext.Request = request
+	ok, err := relay.forwardRequestWithPlan(
+		ginContext,
+		"claude",
+		provider,
+		plan.EffectiveEndpoint,
+		map[string]string{},
+		map[string]string{"Content-Type": "application/json", "anthropic-beta": "claude-code-20250219"},
+		plan.BodyBytes,
+		false,
+		plan.EffectiveModel,
+		requestedModel,
+		plan,
+		false,
+	)
+	if err != nil || !ok {
+		t.Fatalf("转发请求失败: ok=%v err=%v", ok, err)
+	}
+
+	page, err := NewLogService(nil).ListRequestLogsPageV2("claude", providerRefFromProvider(provider), "", 10, 0, "", "")
+	if err != nil {
+		t.Fatalf("读取请求日志失败: %v", err)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("请求日志数量 = %d, 期望 1", len(page.Items))
+	}
+	logEntry := page.Items[0]
+	if logEntry.RequestedModel != requestedModel || logEntry.Model != "forced-opus-model" {
+		t.Fatalf("持久化模型路由 = %q -> %q", logEntry.RequestedModel, logEntry.Model)
+	}
+	if !logEntry.ModelRouteCaptured || logEntry.MappedModel != "vendor-opus-4.8" || logEntry.ModelMappingPattern != "claude-opus-*" || logEntry.ModelMappingTarget != "vendor-opus-*" || logEntry.ModelOverride != "forced-opus-model" {
+		t.Fatalf("持久化模型路由详情错误: %#v", logEntry)
+	}
+	if logEntry.ReasoningEffort != "high" || logEntry.ReasoningEffortSource != reasoningEffortSourceModelMapping {
+		t.Fatalf("持久化思考强度错误: %#v", logEntry)
+	}
+}
+
+func TestForwardRequestPersistsStreamDiagnostics(t *testing.T) {
+	useIsolatedHomeDir(t)
+	gin.SetMode(gin.TestMode)
+	if err := InitDatabase(); err != nil {
+		t.Fatalf("初始化数据库失败: %v", err)
+	}
+	db, err := xdb.DB("default")
+	if err != nil {
+		t.Fatalf("获取数据库连接失败: %v", err)
+	}
+
+	previousLogQueue := GlobalDBQueueLogs
+	logQueue := NewDBWriteQueue(db, 32, true)
+	GlobalDBQueueLogs = logQueue
+	t.Cleanup(func() {
+		_ = logQueue.Shutdown(2 * time.Second)
+		GlobalDBQueueLogs = previousLogQueue
+	})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = writer.Write([]byte("data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"context_compaction\",\"encrypted_content\":\"opaque\"}}\n\n"))
+		_, _ = writer.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"))
+	}))
+	defer upstream.Close()
+
+	provider := Provider{
+		ID:      89,
+		Name:    "Stream Diagnostics",
+		APIURL:  upstream.URL,
+		APIKey:  "test-key",
+		Enabled: true,
+	}
+	bodyBytes := []byte(`{"model":"gpt-5.3-codex","stream":true,"input":[{"type":"context_compaction"}]}`)
+	plan := providerRequestPlan{
+		OriginalBodyBytes: bodyBytes,
+		BodyBytes:         bodyBytes,
+		EffectiveModel:    "gpt-5.3-codex",
+		EffectiveEndpoint: "/responses",
+	}
+	relay := NewProviderRelayService(nil, nil, nil, nil, nil, nil, "")
+	request := httptest.NewRequest(http.MethodPost, "/responses", bytes.NewReader(bodyBytes))
+	response := httptest.NewRecorder()
+	ginContext, _ := gin.CreateTestContext(response)
+	ginContext.Request = request
+	ok, err := relay.forwardRequestWithPlan(
+		ginContext,
+		"codex",
+		provider,
+		plan.EffectiveEndpoint,
+		map[string]string{},
+		map[string]string{"Content-Type": "application/json"},
+		plan.BodyBytes,
+		true,
+		plan.EffectiveModel,
+		"gpt-5.3-codex",
+		plan,
+		false,
+	)
+	if err != nil || !ok {
+		t.Fatalf("转发请求失败: ok=%v err=%v", ok, err)
+	}
+
+	page, err := NewLogService(nil).ListRequestLogsPageV2("codex", providerRefFromProvider(provider), "", 10, 0, "", "")
+	if err != nil {
+		t.Fatalf("读取请求日志失败: %v", err)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("请求日志数量 = %d, 期望 1", len(page.Items))
+	}
+	logEntry := page.Items[0]
+	if logEntry.StreamLastEvent != "response.completed" || logEntry.StreamTerminalEvent != "response.completed" || logEntry.StreamErrorKind != "" {
+		t.Fatalf("持久化流生命周期错误: %#v", logEntry)
+	}
+	if !logEntry.StreamCompactionRequested || !logEntry.StreamCompactionObserved || logEntry.StreamBytes == 0 || logEntry.UpstreamProtocol == "" {
+		t.Fatalf("持久化流诊断错误: %#v", logEntry)
 	}
 }
 
@@ -754,6 +1443,32 @@ func TestExtractRequestLogReasoningEffortAfterGeminiOverrides(t *testing.T) {
 	}
 }
 
+func TestApplyGeminiRequestLogReasoningTracksOverrideSource(t *testing.T) {
+	originalBody := []byte(`{"generationConfig":{"thinkingConfig":{"thinkingBudget":1000}}}`)
+	provider := GeminiProvider{
+		RequestBodyOverrides: map[string]interface{}{
+			"generationConfig": map[string]interface{}{
+				"thinkingConfig": map[string]interface{}{
+					"thinkingBudget": 20000,
+				},
+			},
+		},
+	}
+	currentBody, err := buildGeminiRequestBody(originalBody, provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestLog := &ReqeustLog{RequestedModel: "gemini-2.5-pro"}
+	applyGeminiRequestLogReasoning(requestLog, originalBody, currentBody, provider.RequestBodyOverrides)
+
+	if requestLog.ReasoningEffort != "high" {
+		t.Fatalf("ReasoningEffort=%q，期望 high", requestLog.ReasoningEffort)
+	}
+	if requestLog.ReasoningEffortSource != reasoningEffortSourceRequestBodyOverride {
+		t.Fatalf("ReasoningEffortSource=%q，期望 %q", requestLog.ReasoningEffortSource, reasoningEffortSourceRequestBodyOverride)
+	}
+}
+
 func TestDeriveCodexThreadSessionHash(t *testing.T) {
 	tests := []struct {
 		name string
@@ -977,6 +1692,348 @@ func BenchmarkReplaceModelInRequestBody(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_, _ = ReplaceModelInRequestBody(bodyBytes, "anthropic/claude-sonnet-4")
+	}
+}
+
+func BenchmarkXRequestCurlPreparation(b *testing.B) {
+	for _, size := range []int{4 << 10, 256 << 10, 2 << 20} {
+		body := `{"model":"claude-opus-4-6","input":"` + strings.Repeat("x", size) + `"}`
+		prepare := func() error {
+			request, err := http.NewRequest(http.MethodPost, "https://example.com/v1/messages", strings.NewReader(body))
+			if err != nil {
+				return err
+			}
+			_, err = xrequest.GetCurlCommand(request)
+			return err
+		}
+		b.Run(fmt.Sprintf("%dKB/serial", size>>10), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if err := prepare(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("%dKB/parallel16", size>>10), func(b *testing.B) {
+			b.ReportAllocs()
+			jobs := make(chan struct{}, 16)
+			var workers sync.WaitGroup
+			workers.Add(16)
+			for worker := 0; worker < 16; worker++ {
+				go func() {
+					defer workers.Done()
+					for range jobs {
+						if err := prepare(); err != nil {
+							b.Error(err)
+						}
+					}
+				}()
+			}
+			for i := 0; i < b.N; i++ {
+				jobs <- struct{}{}
+			}
+			close(jobs)
+			workers.Wait()
+		})
+	}
+}
+
+type firstWriteRecorder struct {
+	*httptest.ResponseRecorder
+	once       sync.Once
+	firstWrite chan struct{}
+}
+
+func (writer *firstWriteRecorder) Write(data []byte) (int, error) {
+	written, err := writer.ResponseRecorder.Write(data)
+	writer.once.Do(func() { close(writer.firstWrite) })
+	return written, err
+}
+
+func (writer *firstWriteRecorder) Flush() {
+	writer.ResponseRecorder.Flush()
+}
+
+func TestForwardRelayResponseFlushesFirstSSELineImmediately(t *testing.T) {
+	reader, upstreamWriter := io.Pipe()
+	response := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       reader,
+	}
+	writer := &firstWriteRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		firstWrite:       make(chan struct{}),
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := forwardRelayResponse(response, writer, true)
+		done <- err
+	}()
+
+	if _, err := upstreamWriter.Write([]byte("data: first\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-writer.firstWrite:
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("首个 SSE 行未及时转发")
+	}
+	if got := writer.Body.String(); got != "data: first\n" {
+		t.Fatalf("首个 SSE 行 = %q", got)
+	}
+	_ = upstreamWriter.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestForwardRelayResponseTreatsSingleLineStreamBodyAsJSON(t *testing.T) {
+	response := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+	}
+	writer := httptest.NewRecorder()
+	if _, err := forwardRelayResponse(response, writer, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := writer.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+	if got := writer.Body.String(); got != `{"ok":true}` {
+		t.Fatalf("body = %q", got)
+	}
+}
+
+func TestForwardRelayResponseDoesNotCommitHeadersForEmptyStream(t *testing.T) {
+	response := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type": []string{"text/event-stream"},
+			"X-Upstream":   []string{"empty-stream"},
+		},
+		Body: io.NopCloser(strings.NewReader("")),
+	}
+	writer := httptest.NewRecorder()
+	written, err := forwardRelayResponse(response, writer, true)
+	if !errors.Is(err, errIncompleteStream) {
+		t.Fatalf("空流错误 = %v，期望包含 errIncompleteStream", err)
+	}
+	if written != 0 || writer.Body.Len() != 0 {
+		t.Fatalf("空流不应写入客户端，written=%d body=%q", written, writer.Body.String())
+	}
+	if got := writer.Header().Get("X-Upstream"); got != "" {
+		t.Fatalf("空流不应提交上游响应头，X-Upstream=%q", got)
+	}
+}
+
+func TestRelayPerformanceTraceAccumulatesCompatibilityAttempts(t *testing.T) {
+	base := time.Now()
+	requestLog := &ReqeustLog{}
+	first := &relayPerformanceTrace{
+		requestStartedAt:  base,
+		getConnAt:         base.Add(2 * time.Millisecond),
+		firstResponseByte: base.Add(12 * time.Millisecond),
+		dnsDuration:       3 * time.Millisecond,
+		connectDuration:   4 * time.Millisecond,
+		tlsDuration:       5 * time.Millisecond,
+	}
+	first.apply(requestLog, time.Time{})
+
+	secondStart := base.Add(20 * time.Millisecond)
+	second := &relayPerformanceTrace{
+		requestStartedAt:  secondStart,
+		getConnAt:         secondStart.Add(3 * time.Millisecond),
+		firstResponseByte: secondStart.Add(11 * time.Millisecond),
+		connectionReused:  true,
+	}
+	second.apply(requestLog, secondStart.Add(12*time.Millisecond))
+
+	if requestLog.ProxyPrepareMs != 5 || requestLog.UpstreamTTFBMs != 18 {
+		t.Fatalf("兼容重试耗时未累计: prepare=%v, ttfb=%v", requestLog.ProxyPrepareMs, requestLog.UpstreamTTFBMs)
+	}
+	if requestLog.DNSMs != 3 || requestLog.ConnectMs != 4 || requestLog.TLSMs != 5 || requestLog.ProxyStreamDelayMs != 1 {
+		t.Fatalf("网络阶段耗时异常: %#v", requestLog)
+	}
+	if !requestLog.ConnectionReused {
+		t.Fatalf("连接复用状态应反映最后一次尝试")
+	}
+}
+
+func TestRelayTimedResponseWriterRecordsWriteStart(t *testing.T) {
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	blockingWriter := &blockingGinResponseWriter{
+		ResponseWriter: context.Writer,
+		entered:        make(chan time.Time, 1),
+		release:        make(chan struct{}),
+	}
+	timedWriter := &relayTimedResponseWriter{ResponseWriter: blockingWriter}
+	done := make(chan struct{})
+	go func() {
+		_, _ = timedWriter.Write([]byte("data"))
+		close(done)
+	}()
+
+	<-blockingWriter.entered
+	time.Sleep(20 * time.Millisecond)
+	releasedAt := time.Now()
+	close(blockingWriter.release)
+	<-done
+	if firstWrite := timedWriter.firstWriteAt(); firstWrite.IsZero() || !firstWrite.Before(releasedAt) {
+		t.Fatalf("首写时间应记录调用开始而不是阻塞结束: %v >= %v", firstWrite, releasedAt)
+	}
+}
+
+func TestProviderRelaySharedTransportReusesConnection(t *testing.T) {
+	var newConnections atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"ok":true}`))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConnections.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	relay := NewProviderRelayService(nil, nil, nil, nil, nil, nil, "")
+	defer relay.upstreamTransport.CloseIdleConnections()
+	client := &http.Client{Transport: relay.upstreamTransport}
+	for i := 0; i < 2; i++ {
+		response, err := client.Get(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+	}
+	if got := newConnections.Load(); got != 1 {
+		t.Fatalf("新建连接数 = %d，期望 1", got)
+	}
+}
+
+func TestForwardRequestCancelsUpstreamWhenClientDisconnects(t *testing.T) {
+	upstreamStarted := make(chan struct{})
+	releaseUpstream := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		close(upstreamStarted)
+		select {
+		case <-request.Context().Done():
+		case <-releaseUpstream:
+		}
+	}))
+	defer func() {
+		close(releaseUpstream)
+		server.Close()
+	}()
+
+	requestContext, cancel := context.WithCancel(context.Background())
+	request := httptest.NewRequest(http.MethodPost, "/responses", strings.NewReader(`{"model":"gpt-5.4"}`)).WithContext(requestContext)
+	responseRecorder := httptest.NewRecorder()
+	ginContext, _ := gin.CreateTestContext(responseRecorder)
+	ginContext.Request = request
+	relay := NewProviderRelayService(nil, nil, nil, nil, nil, nil, "")
+	provider := Provider{ID: 1, Name: "Cancelable", APIURL: server.URL, APIKey: "key", Enabled: true}
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := relay.forwardRequest(
+			ginContext,
+			"codex",
+			provider,
+			"/responses",
+			nil,
+			nil,
+			[]byte(`{"model":"gpt-5.4"}`),
+			false,
+			"gpt-5.4",
+			"gpt-5.4",
+		)
+		result <- err
+	}()
+
+	select {
+	case <-upstreamStarted:
+	case <-time.After(time.Second):
+		t.Fatal("上游请求未启动")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, errClientAbort) {
+			t.Fatalf("返回错误 = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("转发请求未及时返回")
+	}
+}
+
+func TestBlacklistSuccessNeedsWrite(t *testing.T) {
+	now := time.Now()
+	config := *DefaultBlacklistLevelConfig()
+	config.EnableLevelBlacklist = true
+	if blacklistSuccessNeedsWrite(config, 0, 0, sql.NullTime{}, 0, sql.NullTime{}, now) {
+		t.Fatal("健康记录不应反复写入")
+	}
+	if !blacklistSuccessNeedsWrite(config, 1, 0, sql.NullTime{}, 0, sql.NullTime{}, now) {
+		t.Fatal("失败计数未清零时应写入")
+	}
+	recoveredAt := sql.NullTime{Time: now.Add(-2 * time.Hour), Valid: true}
+	if !blacklistSuccessNeedsWrite(config, 0, 2, recoveredAt, 1, sql.NullTime{}, now) {
+		t.Fatal("跨过新的降级小时时应写入")
+	}
+}
+
+func TestBlacklistSnapshotKeepsPreviousStateWhenRowScanFails(t *testing.T) {
+	useIsolatedHomeDir(t)
+	if err := InitDatabase(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := xdb.DB("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM provider_blacklist`); err != nil {
+		t.Fatal(err)
+	}
+	until := time.Now().Add(time.Hour)
+	if _, err := db.Exec(`
+		INSERT INTO provider_blacklist (
+			platform, provider_id, provider_name, failure_count, blacklist_level, blacklisted_until
+		) VALUES (?, ?, ?, ?, ?, ?)
+	`, "claude", "1", "Provider", 0, 1, until); err != nil {
+		t.Fatal(err)
+	}
+
+	service := NewBlacklistService(NewSettingsService(), nil)
+	defer service.Stop()
+	if blacklisted, _ := service.IsBlacklistedByID("claude", "1", "Provider"); !blacklisted {
+		t.Fatalf("初始黑名单状态未加载")
+	}
+	if _, err := db.Exec(`UPDATE provider_blacklist SET failure_count = 'invalid' WHERE provider_id = '1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	service.RefreshRuntimeSnapshot()
+	if blacklisted, _ := service.IsBlacklistedByID("claude", "1", "Provider"); !blacklisted {
+		t.Fatalf("扫描异常不应发布缺失供应商的不完整快照")
+	}
+}
+
+func TestResolveProviderModelWithoutBodyCopyMatchesOverrides(t *testing.T) {
+	provider := Provider{
+		ModelMapping:         map[string]string{"claude-*": "vendor-*"},
+		RequestBodyOverrides: map[string]interface{}{"model": "override-model"},
+	}
+	if got := resolveProviderModelWithoutBodyCopy(provider, "claude-opus"); got != "override-model" {
+		t.Fatalf("顶层 model 覆盖结果 = %q", got)
+	}
+	provider.RequestBodyOverrides["model"] = nil
+	if got := resolveProviderModelWithoutBodyCopy(provider, "claude-opus"); got != "vendor-opus" {
+		t.Fatalf("null model 覆盖应回退到映射模型，实际 %q", got)
 	}
 }
 
@@ -1306,21 +2363,21 @@ func TestProviderConcurrencySlotLimitAndRelease(t *testing.T) {
 	relay := NewProviderRelayService(nil, nil, nil, nil, nil, nil, "")
 	providerID := "provider-a"
 
-	release, ok := relay.acquireProviderConcurrencySlot("claude", providerID, 1, true, providerConcurrencyRequestMeta{})
+	_, release, ok := relay.acquireProviderConcurrencySlot("claude", providerID, 1, true, providerConcurrencyRequestMeta{})
 	if !ok {
 		t.Fatalf("first provider concurrency slot should be acquired")
 	}
 	if got := relay.providerConcurrencyCount("claude", providerID); got != 1 {
 		t.Fatalf("active concurrency = %d, want 1", got)
 	}
-	if _, ok := relay.acquireProviderConcurrencySlot("claude", providerID, 1, true, providerConcurrencyRequestMeta{}); ok {
+	if _, _, ok := relay.acquireProviderConcurrencySlot("claude", providerID, 1, true, providerConcurrencyRequestMeta{}); ok {
 		t.Fatalf("second provider concurrency slot should be rejected")
 	}
 	release()
 	if got := relay.providerConcurrencyCount("claude", providerID); got != 0 {
 		t.Fatalf("active concurrency after release = %d, want 0", got)
 	}
-	if releaseAgain, ok := relay.acquireProviderConcurrencySlot("claude", providerID, 1, true, providerConcurrencyRequestMeta{}); !ok {
+	if _, releaseAgain, ok := relay.acquireProviderConcurrencySlot("claude", providerID, 1, true, providerConcurrencyRequestMeta{}); !ok {
 		t.Fatalf("provider concurrency slot should be reusable after release")
 	} else {
 		releaseAgain()
@@ -1333,7 +2390,7 @@ func TestProviderConcurrencySlotUnlimitedWhenLimitEmpty(t *testing.T) {
 	releases := make([]func(), 0, 3)
 
 	for i := 0; i < 3; i++ {
-		release, ok := relay.acquireProviderConcurrencySlot("claude", providerID, 0, true, providerConcurrencyRequestMeta{})
+		_, release, ok := relay.acquireProviderConcurrencySlot("claude", providerID, 0, true, providerConcurrencyRequestMeta{})
 		if !ok {
 			t.Fatalf("unlimited provider concurrency slot should be acquired")
 		}
@@ -1356,7 +2413,7 @@ func TestProviderConcurrencySlotTracksWithoutEnforcingLimit(t *testing.T) {
 	releases := make([]func(), 0, 3)
 
 	for i := 0; i < 3; i++ {
-		release, ok := relay.acquireProviderConcurrencySlot("claude", providerID, 1, false, providerConcurrencyRequestMeta{})
+		_, release, ok := relay.acquireProviderConcurrencySlot("claude", providerID, 1, false, providerConcurrencyRequestMeta{})
 		if !ok {
 			t.Fatalf("provider concurrency slot should be acquired when limit is disabled")
 		}
@@ -1377,12 +2434,20 @@ func TestProviderConcurrencySlotTracksRequestDetails(t *testing.T) {
 	relay := NewProviderRelayService(nil, nil, nil, nil, nil, nil, "")
 	providerID := "provider-a"
 
-	release, ok := relay.acquireProviderConcurrencySlot("claude", providerID, 1, false, providerConcurrencyRequestMeta{
-		ProviderName: "Provider A",
-		UserAgent:    "Codex-CLI/1.0",
-		Model:        "claude-sonnet",
-		Endpoint:     "/v1/messages",
-		IsStream:     true,
+	updateParameters, release, ok := relay.acquireProviderConcurrencySlot("claude", providerID, 1, false, providerConcurrencyRequestMeta{
+		ProviderName:        "Provider A",
+		UserAgent:           "Codex-CLI/1.0",
+		RequestedModel:      "claude-sonnet-4.8",
+		Model:               "vendor-sonnet-4.8",
+		MappedModel:         "vendor-sonnet-4.8",
+		ModelMappingPattern: "claude-sonnet-*",
+		ModelMappingTarget:  "vendor-sonnet-*",
+		ModelRouteCaptured:  true,
+		Parameters: []ProviderConcurrencyRequestParameter{
+			{Key: providerRequestParameterReasoningEffort, RequestedValue: "medium", ActualValue: "high", Source: reasoningEffortSourceModelMapping},
+		},
+		Endpoint: "/v1/messages",
+		IsStream: true,
 	})
 	if !ok {
 		t.Fatalf("provider concurrency slot should be acquired")
@@ -1395,14 +2460,27 @@ func TestProviderConcurrencySlotTracksRequestDetails(t *testing.T) {
 	if details[0].UserAgent != "Codex-CLI/1.0" {
 		t.Fatalf("user agent = %q, want Codex-CLI/1.0", details[0].UserAgent)
 	}
-	if details[0].Model != "claude-sonnet" {
-		t.Fatalf("model = %q, want claude-sonnet", details[0].Model)
+	if details[0].RequestedModel != "claude-sonnet-4.8" || details[0].Model != "vendor-sonnet-4.8" {
+		t.Fatalf("model route = %q -> %q", details[0].RequestedModel, details[0].Model)
+	}
+	if !details[0].ModelRouteCaptured || details[0].MappedModel != "vendor-sonnet-4.8" || details[0].ModelMappingPattern != "claude-sonnet-*" || details[0].ModelMappingTarget != "vendor-sonnet-*" {
+		t.Fatalf("model route details = %#v", details[0])
 	}
 	if details[0].Endpoint != "/v1/messages" {
 		t.Fatalf("endpoint = %q, want /v1/messages", details[0].Endpoint)
 	}
 	if !details[0].IsStream {
 		t.Fatalf("is stream = false, want true")
+	}
+	if parameter := providerRequestParameterByKey(details[0].Parameters, providerRequestParameterReasoningEffort); parameter.ActualValue != "high" {
+		t.Fatalf("active request parameters = %#v", details[0].Parameters)
+	}
+	updateParameters([]ProviderConcurrencyRequestParameter{
+		{Key: providerRequestParameterReasoningEffort, RequestedValue: "medium"},
+	})
+	details = relay.providerConcurrencyRequestDetails("claude", providerID)
+	if parameter := providerRequestParameterByKey(details[0].Parameters, providerRequestParameterReasoningEffort); parameter.RequestedValue != "medium" || parameter.ActualValue != "" {
+		t.Fatalf("updated active request parameters = %#v", details[0].Parameters)
 	}
 
 	release()
@@ -1489,5 +2567,26 @@ func TestRoundRobinOrderPreviewDoesNotAdvanceState(t *testing.T) {
 	}
 	if providerRefFromProvider(second[0]) != "2" {
 		t.Fatalf("preview 不应推进状态，下一次真实轮询仍应为第二位，got %s", second[0].Name)
+	}
+}
+
+func TestRemoveClaudeClientAuthHeadersRemovesStandardAndSelectedCustomHeader(t *testing.T) {
+	headers := map[string]string{
+		"authorization":  "Bearer client-token",
+		"X-Api-Key":      "client-key",
+		"X-Goog-Api-Key": "client-google-key",
+		"X-Custom-Auth":  "client-custom-key",
+		"User-Agent":     "claude-code",
+	}
+
+	removeClaudeClientAuthHeaders(headers, "X-Custom-Auth")
+
+	for _, key := range []string{"Authorization", "x-api-key", "x-goog-api-key", "x-custom-auth"} {
+		if value := getHeaderValueCaseInsensitive(headers, key); value != "" {
+			t.Fatalf("认证头 %s 未清理: %q", key, value)
+		}
+	}
+	if got := headers["User-Agent"]; got != "claude-code" {
+		t.Fatalf("无关请求头被修改: %#v", headers)
 	}
 }

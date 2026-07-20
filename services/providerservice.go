@@ -1,6 +1,7 @@
 package services
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -9,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/daodao97/xgo/xdb"
 )
@@ -47,9 +49,9 @@ type Provider struct {
 	AnthropicCacheTTL string `json:"anthropicCacheTTL,omitempty"`
 	// 隐藏排序字段：仅控制启用 / 未启用组内顺序
 	SortOrder int `json:"sortOrder,omitempty"`
-	// 记忆启用组内顺序，切回启用时优先恢复
+	// 持久化启用组内顺序
 	EnabledSortOrder int `json:"enabledSortOrder,omitempty"`
-	// 记忆未启用组内顺序，切回未启用时优先恢复
+	// 持久化未启用组内顺序
 	DisabledSortOrder int `json:"disabledSortOrder,omitempty"`
 
 	// CLI 配置草稿 - 存储供应商关联的 CLI 可编辑配置
@@ -67,6 +69,17 @@ type Provider struct {
 	// 模型映射 - 外部模型名 -> Provider 内部模型名
 	// 支持精确匹配和通配符（如 "claude-*" -> "anthropic/claude-*"）
 	ModelMapping map[string]string `json:"modelMapping,omitempty"`
+
+	// 已关闭的模型映射 - 模型映射 key -> true
+	// 未配置或不存在的 key 默认开启，确保兼容历史配置
+	ModelMappingDisabled map[string]bool `json:"modelMappingDisabled,omitempty"`
+
+	// 模型映射思考强度 - 模型映射 key -> 强制思考强度
+	// 空值或未配置表示保留请求原有强度
+	ModelMappingReasoningEfforts map[string]string `json:"modelMappingReasoningEfforts,omitempty"`
+
+	// 模型映射 1M 上下文声明 - 模型映射 key -> true
+	ModelMappingSupports1M map[string]bool `json:"modelMappingSupports1M,omitempty"`
 
 	// 模型映射未命中策略：
 	// - block: 未命中映射时跳过该 Provider（默认）
@@ -184,6 +197,90 @@ type ProviderService struct {
 
 	providerPricingOverridesMu sync.RWMutex
 	providerPricingOverrides   providerPricingOverrideStore
+
+	snapshotMu          sync.RWMutex
+	snapshots           map[string]providerConfigSnapshot
+	snapshotStop        chan struct{}
+	snapshotDone        chan struct{}
+	snapshotLifecycleMu sync.Mutex
+	snapshotStarted     bool
+	snapshotStopped     bool
+}
+
+type providerConfigSnapshot struct {
+	providers   []Provider
+	fingerprint [sha256.Size]byte
+	exists      bool
+}
+
+func cloneProvider(provider Provider) Provider {
+	cloned := provider
+	if provider.CLIConfig != nil {
+		cloned.CLIConfig = cloneJSONLikeMap(provider.CLIConfig)
+	}
+	if provider.SupportedModels != nil {
+		cloned.SupportedModels = make(map[string]bool, len(provider.SupportedModels))
+		for key, value := range provider.SupportedModels {
+			cloned.SupportedModels[key] = value
+		}
+	}
+	if provider.ModelMapping != nil {
+		cloned.ModelMapping = make(map[string]string, len(provider.ModelMapping))
+		for key, value := range provider.ModelMapping {
+			cloned.ModelMapping[key] = value
+		}
+	}
+	if provider.ModelMappingDisabled != nil {
+		cloned.ModelMappingDisabled = make(map[string]bool, len(provider.ModelMappingDisabled))
+		for key, value := range provider.ModelMappingDisabled {
+			cloned.ModelMappingDisabled[key] = value
+		}
+	}
+	if provider.ModelMappingReasoningEfforts != nil {
+		cloned.ModelMappingReasoningEfforts = make(map[string]string, len(provider.ModelMappingReasoningEfforts))
+		for key, value := range provider.ModelMappingReasoningEfforts {
+			cloned.ModelMappingReasoningEfforts[key] = value
+		}
+	}
+	if provider.ModelMappingSupports1M != nil {
+		cloned.ModelMappingSupports1M = make(map[string]bool, len(provider.ModelMappingSupports1M))
+		for key, value := range provider.ModelMappingSupports1M {
+			cloned.ModelMappingSupports1M[key] = value
+		}
+	}
+	cloned.ModelPassthroughPatterns = append([]string(nil), provider.ModelPassthroughPatterns...)
+	if provider.RequestBodyOverrides != nil {
+		cloned.RequestBodyOverrides = cloneJSONLikeMap(provider.RequestBodyOverrides)
+	}
+	if provider.AvailabilityConfig != nil {
+		availability := *provider.AvailabilityConfig
+		cloned.AvailabilityConfig = &availability
+	}
+	if provider.BudgetQuotaSettings != nil {
+		budget := *provider.BudgetQuotaSettings
+		cloned.BudgetQuotaSettings = &budget
+	}
+	if provider.BudgetQuotaUsedAdjustments != nil {
+		adjustments := *provider.BudgetQuotaUsedAdjustments
+		cloned.BudgetQuotaUsedAdjustments = &adjustments
+	}
+	if provider.ProviderQuotaQueryConfig != nil {
+		quotaConfig := *provider.ProviderQuotaQueryConfig
+		cloned.ProviderQuotaQueryConfig = &quotaConfig
+	}
+	cloned.configErrors = append([]string(nil), provider.configErrors...)
+	return cloned
+}
+
+func cloneProviders(providers []Provider) []Provider {
+	if providers == nil {
+		return nil
+	}
+	cloned := make([]Provider, len(providers))
+	for index, provider := range providers {
+		cloned[index] = cloneProvider(provider)
+	}
+	return cloned
 }
 
 func snapshotProviderFile(path string) ([]byte, bool, error) {
@@ -215,8 +312,10 @@ func NewProviderService() *ProviderService {
 	svc := &ProviderService{
 		pricingCache:             make(map[string]providerModelPricingCacheEntry),
 		providerPricingOverrides: newProviderPricingOverrideStore(),
+		snapshots:                make(map[string]providerConfigSnapshot),
+		snapshotStop:             make(chan struct{}),
+		snapshotDone:             make(chan struct{}),
 	}
-
 	overrides, err := loadProviderPricingOverridesFromDB()
 	if err != nil {
 		log.Printf("provider pricing overrides load failed: %v", err)
@@ -244,8 +343,37 @@ func (ps *ProviderService) BindClaudeModelRoutingService(routing *ClaudeModelRou
 	ps.claudeModelRouting = routing
 }
 
-func (ps *ProviderService) Start() error { return nil }
-func (ps *ProviderService) Stop() error  { return nil }
+func (ps *ProviderService) Start() error {
+	if ps == nil {
+		return nil
+	}
+	ps.snapshotLifecycleMu.Lock()
+	defer ps.snapshotLifecycleMu.Unlock()
+	if ps.snapshotStarted || ps.snapshotStopped {
+		return nil
+	}
+	ps.snapshotStarted = true
+	go ps.watchProviderSnapshots()
+	return nil
+}
+func (ps *ProviderService) Stop() error {
+	if ps == nil || ps.snapshotStop == nil {
+		return nil
+	}
+	ps.snapshotLifecycleMu.Lock()
+	started := ps.snapshotStarted
+	if !ps.snapshotStopped {
+		ps.snapshotStopped = true
+		if started {
+			close(ps.snapshotStop)
+		}
+	}
+	ps.snapshotLifecycleMu.Unlock()
+	if started {
+		<-ps.snapshotDone
+	}
+	return nil
+}
 
 func providerFilePath(kind string) (string, error) {
 	return providerConfigPath(kind, true)
@@ -381,6 +509,7 @@ func (ps *ProviderService) loadProvidersRaw(kind string) ([]Provider, error) {
 
 // saveProvidersLocked 内部保存方法，调用方必须已持有锁
 func (ps *ProviderService) saveProvidersLocked(kind string, providers []Provider) error {
+	providers = append([]Provider(nil), providers...)
 	path, err := providerFilePath(kind)
 	if err != nil {
 		return err
@@ -415,6 +544,8 @@ func (ps *ProviderService) saveProvidersLocked(kind string, providers []Provider
 
 		// 验证模型配置
 		p.ModelPassthroughPatterns = normalizeModelPassthroughPatterns(p.ModelPassthroughPatterns)
+		p.ModelMappingDisabled = normalizeModelMappingDisabled(p.ModelMappingDisabled, p.ModelMapping)
+		p.ModelMappingSupports1M = normalizeModelMappingSupports1M(p.ModelMappingSupports1M, p.ModelMapping)
 		if errs := p.validateConfigurationForKind(kind); len(errs) > 0 {
 			for _, errMsg := range errs {
 				validationErrors = append(validationErrors, fmt.Sprintf("[%s] %s", p.Name, errMsg))
@@ -442,12 +573,13 @@ func (ps *ProviderService) saveProvidersLocked(kind string, providers []Provider
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
+	ps.storeProviderSnapshot(kind, providers, sha256.Sum256(data), true)
 	if len(renames) > 0 {
 		syncProviderIdentityRenamesBestEffort(kind, renames)
 	}
 	if strings.EqualFold(strings.TrimSpace(kind), "claude") && ps.claudeModelRouting != nil {
-		previousSnapshot := append([]Provider(nil), existingProviders...)
-		nextSnapshot := append([]Provider(nil), providers...)
+		previousSnapshot := cloneProviders(existingProviders)
+		nextSnapshot := cloneProviders(providers)
 		ps.claudeModelRouting.HandleProvidersChanged(previousSnapshot, nextSnapshot)
 	}
 
@@ -535,6 +667,27 @@ func filterRuntimeProviders(kind string, providers []Provider) []Provider {
 }
 
 func (ps *ProviderService) LoadProviders(kind string) ([]Provider, error) {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	ps.snapshotMu.RLock()
+	snapshot, ok := ps.snapshots[kind]
+	ps.snapshotMu.RUnlock()
+	if ok {
+		return cloneProviders(snapshot.providers), nil
+	}
+
+	providers, err := ps.loadProvidersFromDisk(kind)
+	if err != nil {
+		return nil, err
+	}
+	fingerprint, exists, fingerprintErr := providerConfigFingerprint(kind)
+	if fingerprintErr != nil {
+		return nil, fingerprintErr
+	}
+	ps.storeProviderSnapshot(kind, providers, fingerprint, exists)
+	return cloneProviders(providers), nil
+}
+
+func (ps *ProviderService) loadProvidersFromDisk(kind string) ([]Provider, error) {
 	path, err := resolveProviderReadPath(kind)
 	if err != nil {
 		return nil, err
@@ -582,6 +735,87 @@ func (ps *ProviderService) LoadProviders(kind string) ([]Provider, error) {
 	}
 
 	return envelope.Providers, nil
+}
+
+func providerConfigFingerprint(kind string) ([sha256.Size]byte, bool, error) {
+	path, err := resolveProviderReadPath(kind)
+	if err != nil {
+		return [sha256.Size]byte{}, false, err
+	}
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return [sha256.Size]byte{}, false, nil
+	}
+	if err != nil {
+		return [sha256.Size]byte{}, false, err
+	}
+	return sha256.Sum256(data), true, nil
+}
+
+func (ps *ProviderService) storeProviderSnapshot(kind string, providers []Provider, fingerprint [sha256.Size]byte, exists bool) {
+	ps.snapshotMu.Lock()
+	ps.snapshots[kind] = providerConfigSnapshot{
+		providers:   cloneProviders(providers),
+		fingerprint: fingerprint,
+		exists:      exists,
+	}
+	ps.snapshotMu.Unlock()
+}
+
+func (ps *ProviderService) watchProviderSnapshots() {
+	defer close(ps.snapshotDone)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			ps.refreshProviderSnapshots()
+		case <-ps.snapshotStop:
+			return
+		}
+	}
+}
+
+func (ps *ProviderService) refreshProviderSnapshots() {
+	ps.snapshotMu.RLock()
+	kinds := make([]string, 0, len(ps.snapshots))
+	for kind := range ps.snapshots {
+		kinds = append(kinds, kind)
+	}
+	ps.snapshotMu.RUnlock()
+
+	for _, kind := range kinds {
+		fingerprint, exists, err := providerConfigFingerprint(kind)
+		if err != nil {
+			log.Printf("[ProviderService] 检查供应商快照失败 (kind=%s): %v", kind, err)
+			continue
+		}
+		ps.snapshotMu.RLock()
+		current, ok := ps.snapshots[kind]
+		ps.snapshotMu.RUnlock()
+		if ok && current.exists == exists && current.fingerprint == fingerprint {
+			continue
+		}
+		providers, err := ps.loadProvidersFromDisk(kind)
+		if err != nil {
+			log.Printf("[ProviderService] 外部供应商配置解析失败，继续使用上一份快照 (kind=%s): %v", kind, err)
+			continue
+		}
+		latestFingerprint, latestExists, latestErr := providerConfigFingerprint(kind)
+		if latestErr != nil || latestExists != exists || latestFingerprint != fingerprint {
+			continue
+		}
+		ps.storeProviderSnapshot(kind, providers, fingerprint, exists)
+		ps.mu.Lock()
+		routing := ps.claudeModelRouting
+		ps.mu.Unlock()
+		if kind == "claude" && routing != nil {
+			routing.HandleProvidersChanged(
+				cloneProviders(current.providers),
+				cloneProviders(providers),
+			)
+		}
+	}
 }
 
 // loadProvidersNoLock 内部加载方法，在持有锁的情况下调用（避免递归加锁）
@@ -790,6 +1024,24 @@ func (ps *ProviderService) DuplicateProvider(kind string, sourceID int64) (*Prov
 			cloned.ModelMapping[k] = v
 		}
 	}
+	if source.ModelMappingDisabled != nil {
+		cloned.ModelMappingDisabled = make(map[string]bool, len(source.ModelMappingDisabled))
+		for k, v := range source.ModelMappingDisabled {
+			cloned.ModelMappingDisabled[k] = v
+		}
+	}
+	if source.ModelMappingReasoningEfforts != nil {
+		cloned.ModelMappingReasoningEfforts = make(map[string]string, len(source.ModelMappingReasoningEfforts))
+		for k, v := range source.ModelMappingReasoningEfforts {
+			cloned.ModelMappingReasoningEfforts[k] = v
+		}
+	}
+	if source.ModelMappingSupports1M != nil {
+		cloned.ModelMappingSupports1M = make(map[string]bool, len(source.ModelMappingSupports1M))
+		for k, v := range source.ModelMappingSupports1M {
+			cloned.ModelMappingSupports1M[k] = v
+		}
+	}
 	if source.ModelPassthroughPatterns != nil {
 		cloned.ModelPassthroughPatterns = append([]string(nil), source.ModelPassthroughPatterns...)
 	}
@@ -905,20 +1157,42 @@ func (p *Provider) isClaudeRoutedModelSupported(requestedModel, effectiveModel s
 // GetEffectiveModel 获取实际应该使用的模型名
 // 如果存在映射（精确或通配符），返回映射后的模型名；否则返回原模型名
 func (p *Provider) GetEffectiveModel(requestedModel string) string {
-	if mappedModel, matched := p.resolveModelMapping(requestedModel); matched {
-		return mappedModel
+	detail := p.resolveModelMappingDetail(requestedModel)
+	if detail.Matched {
+		return detail.MappedModel
 	}
 	return requestedModel
 }
 
+type providerModelMappingDetail struct {
+	MappedModel     string
+	Pattern         string
+	TargetPattern   string
+	ReasoningEffort string
+	Supports1M      bool
+	Matched         bool
+}
+
 func (p *Provider) resolveModelMapping(requestedModel string) (string, bool) {
+	detail := p.resolveModelMappingDetail(requestedModel)
+	return detail.MappedModel, detail.Matched
+}
+
+func (p *Provider) resolveModelMappingDetail(requestedModel string) providerModelMappingDetail {
 	if p == nil || len(p.ModelMapping) == 0 {
-		return requestedModel, false
+		return providerModelMappingDetail{MappedModel: requestedModel}
 	}
 
 	// 优先查找精确映射
-	if mappedModel, exists := p.ModelMapping[requestedModel]; exists {
-		return mappedModel, true
+	if mappedModel, exists := p.ModelMapping[requestedModel]; exists && p.isModelMappingEnabled(requestedModel) {
+		return providerModelMappingDetail{
+			MappedModel:     mappedModel,
+			Pattern:         requestedModel,
+			TargetPattern:   mappedModel,
+			ReasoningEffort: strings.TrimSpace(p.ModelMappingReasoningEfforts[requestedModel]),
+			Supports1M:      p.ModelMappingSupports1M[requestedModel],
+			Matched:         true,
+		}
 	}
 
 	// 查找通配符映射
@@ -929,6 +1203,9 @@ func (p *Provider) resolveModelMapping(requestedModel string) (string, bool) {
 	}
 	matches := make([]wildcardMapping, 0)
 	for pattern, replacement := range p.ModelMapping {
+		if !p.isModelMappingEnabled(pattern) {
+			continue
+		}
 		if strings.Count(pattern, "*") != 1 || strings.Count(replacement, "*") > 1 || !matchWildcard(pattern, requestedModel) {
 			continue
 		}
@@ -940,7 +1217,7 @@ func (p *Provider) resolveModelMapping(requestedModel string) (string, bool) {
 	}
 	if len(matches) == 0 {
 		// 无映射，返回原模型名
-		return requestedModel, false
+		return providerModelMappingDetail{MappedModel: requestedModel}
 	}
 	sort.Slice(matches, func(i, j int) bool {
 		if matches[i].literalSize != matches[j].literalSize {
@@ -949,7 +1226,68 @@ func (p *Provider) resolveModelMapping(requestedModel string) (string, bool) {
 		return matches[i].pattern < matches[j].pattern
 	})
 	selected := matches[0]
-	return applyWildcardMapping(selected.pattern, selected.replacement, requestedModel), true
+	return providerModelMappingDetail{
+		MappedModel:     applyWildcardMapping(selected.pattern, selected.replacement, requestedModel),
+		Pattern:         selected.pattern,
+		TargetPattern:   selected.replacement,
+		ReasoningEffort: strings.TrimSpace(p.ModelMappingReasoningEfforts[selected.pattern]),
+		Supports1M:      p.ModelMappingSupports1M[selected.pattern],
+		Matched:         true,
+	}
+}
+
+func normalizeModelMappingDisabled(disabled map[string]bool, modelMapping map[string]string) map[string]bool {
+	if len(disabled) == 0 || len(modelMapping) == 0 {
+		return nil
+	}
+	normalized := make(map[string]bool)
+	for key, isDisabled := range disabled {
+		if !isDisabled {
+			continue
+		}
+		if _, exists := modelMapping[key]; exists {
+			normalized[key] = true
+		}
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	return normalized
+}
+
+func normalizeModelMappingSupports1M(supports1M map[string]bool, modelMapping map[string]string) map[string]bool {
+	if len(supports1M) == 0 || len(modelMapping) == 0 {
+		return nil
+	}
+	normalized := make(map[string]bool)
+	for key, enabled := range supports1M {
+		if enabled {
+			if _, exists := modelMapping[key]; exists {
+				normalized[key] = true
+			}
+		}
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	return normalized
+}
+
+func (p *Provider) isModelMappingEnabled(key string) bool {
+	return p == nil || !p.ModelMappingDisabled[key]
+}
+
+func (p *Provider) activeModelMappingCount() int {
+	if p == nil {
+		return 0
+	}
+	count := 0
+	for key := range p.ModelMapping {
+		if p.isModelMappingEnabled(key) {
+			count++
+		}
+	}
+	return count
 }
 
 func normalizeModelMappingMissPolicy(policy string) string {
@@ -1010,6 +1348,9 @@ func (p *Provider) validateConfiguration(validateMappingTargets bool) []string {
 	// 仅当两者都有实际内容时才校验（空 map 不触发校验）
 	if validateMappingTargets && len(p.ModelMapping) > 0 && len(p.SupportedModels) > 0 {
 		for externalModel, internalModel := range p.ModelMapping {
+			if !p.isModelMappingEnabled(externalModel) {
+				continue
+			}
 			// 检查是否为通配符映射
 			if strings.Contains(internalModel, "*") {
 				// 通配符映射暂不验证（需要具体请求才能展开）

@@ -29,7 +29,7 @@
         </p>
       </div>
       <div class="mapping-count">
-        {{ $t('components.provider.modelMapping.ruleCount', { count: mappingList.length }) }}
+        {{ $t('components.provider.modelMapping.ruleCount', { enabled: enabledMappingCount, total: mappingList.length }) }}
       </div>
     </div>
 
@@ -56,7 +56,10 @@
           v-for="mapping in mappingList"
           :key="mapping.key"
           class="mapping-row"
-          :class="{ 'is-editing': editingOriginalKey === mapping.key }"
+          :class="{
+            'is-editing': editingOriginalKey === mapping.key,
+            'is-disabled': !mapping.enabled,
+          }"
         >
           <div class="mapping-content">
             <span
@@ -84,43 +87,69 @@
                 {{ mapping.value }}
               </code>
             </div>
+            <span
+              class="mapping-effort"
+              :class="{ 'is-passthrough': !mapping.reasoningEffort }"
+              :title="mapping.reasoningEffort || $t('components.provider.modelMapping.reasoningEffort.passthrough')"
+            >
+              {{ mapping.reasoningEffort || $t('components.provider.modelMapping.reasoningEffort.passthrough') }}
+            </span>
+            <span v-if="showSupportsOneM && mapping.supportsOneM" class="mapping-one-m-badge">
+              {{ $t('components.provider.modelMapping.supports1MShort') }}
+            </span>
           </div>
 
-          <div class="mapping-row-actions">
-            <button
-              type="button"
-              class="mapping-action"
-              :aria-label="$t('components.provider.modelMapping.edit')"
-              @click="startEditing(mapping.key, mapping.value)"
+          <div class="mapping-row-controls">
+            <label
+              class="mac-switch sm mapping-rule-switch"
+              :title="$t(mapping.enabled ? 'components.provider.modelMapping.disable' : 'components.provider.modelMapping.enable')"
             >
-              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-                <path
-                  d="M11.5 2.5l2 2L6 12l-3 .5.5-3 7.5-7z"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.35"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-            </button>
-            <button
-              type="button"
-              class="mapping-remove"
-              :aria-label="$t('components.provider.modelMapping.remove')"
-              @click="removeMapping(mapping.key)"
-            >
-              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-                <path
-                  d="M3.5 4.5h9M6.25 4.5V3.25h3.5V4.5m-5 2v6m3.25-6v6m3.25-6l-.4 6.25a1 1 0 01-1 .94H6.15a1 1 0 01-1-.94L4.75 6.5"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.25"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-            </button>
+              <input
+                type="checkbox"
+                :checked="mapping.enabled"
+                :disabled="toggleSaving"
+                :aria-label="$t(mapping.enabled ? 'components.provider.modelMapping.disableRule' : 'components.provider.modelMapping.enableRule', { key: mapping.key })"
+                @change="toggleMapping(mapping.key, ($event.target as HTMLInputElement).checked)"
+              />
+              <span></span>
+            </label>
+
+            <div class="mapping-row-actions">
+              <button
+                type="button"
+                class="mapping-action"
+                :aria-label="$t('components.provider.modelMapping.edit')"
+                @click="startEditing(mapping.key, mapping.value, mapping.reasoningEffort, mapping.supportsOneM)"
+              >
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <path
+                    d="M11.5 2.5l2 2L6 12l-3 .5.5-3 7.5-7z"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+              <button
+                type="button"
+                class="mapping-remove"
+                :aria-label="$t('components.provider.modelMapping.remove')"
+                @click="removeMapping(mapping.key)"
+              >
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <path
+                    d="M3.5 4.5h9M6.25 4.5V3.25h3.5V4.5m-5 2v6m3.25-6v6m3.25-6l-.4 6.25a1 1 0 01-1 .94H6.15a1 1 0 01-1-.94L4.75 6.5"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.25"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+            </div>
           </div>
         </div>
       </template>
@@ -130,14 +159,14 @@
     </div>
 
     <div class="mapping-input-panel" :class="{ 'is-editing': isEditing }">
-      <div class="mapping-input-row">
+      <div class="mapping-input-row" :class="{ 'has-one-m': showSupportsOneM }">
         <div class="mapping-field mapping-field--key">
           <SearchableModelInput
             v-model="newKey"
             :placeholder="$t('components.provider.modelMapping.keyPlaceholder')"
             :options="builtinModelOptions"
             :empty-text="$t('components.provider.modelMapping.builtinNoResults')"
-            @keydown.enter.prevent="focusValueInput"
+            @custom-enter="focusValueInput"
             @select="handleBuiltinModelSelect"
           />
         </div>
@@ -154,14 +183,31 @@
         </svg>
 
         <div class="mapping-field">
-          <BaseInput
+          <SearchableModelInput
             ref="valueInputRef"
             v-model="newValue"
-            type="text"
             :placeholder="$t('components.provider.modelMapping.valuePlaceholder')"
-            @keydown.enter.prevent="submitMapping"
+            :options="providerModelOptions"
+            :empty-text="$t('components.provider.modelMapping.providerNoResults')"
+            @custom-enter="submitMapping"
           />
         </div>
+
+        <div class="mapping-field mapping-field--effort">
+          <SearchableModelInput
+            v-model="newReasoningEffort"
+            :options="reasoningEffortOptions"
+            :placeholder="$t('components.provider.modelMapping.reasoningEffort.placeholder')"
+            :empty-text="$t('components.provider.modelMapping.reasoningEffort.customHint')"
+            :aria-label="$t('components.provider.modelMapping.reasoningEffort.label')"
+            max-height="220px"
+          />
+        </div>
+
+        <label v-if="showSupportsOneM" class="mapping-one-m-option">
+          <input v-model="newSupportsOneM" type="checkbox" />
+          <span>{{ $t('components.provider.modelMapping.supports1MLabel') }}</span>
+        </label>
 
         <div class="mapping-actions">
           <button
@@ -289,23 +335,37 @@ import { useI18n } from 'vue-i18n'
 import type { ModelMappingMissPolicy } from '../../data/cards'
 import type { CLIPlatform } from '../../services/cliConfig'
 import { listModelPricing, type ModelPricingRow } from '../../services/modelPricing'
-import { buildBuiltinModelOptions } from '../../utils/builtinModels'
+import { buildBuiltinModelOptions, buildBuiltinProviderModelOptions } from '../../utils/builtinModels'
 import BaseInput from './BaseInput.vue'
+import {
+  removeModelMappingRule,
+  resolveSubmittedModelMappingSupportsOneM,
+  upsertModelMappingRule,
+} from './modelMappingState'
 import SearchableModelInput from './SearchableModelInput.vue'
 
 type MappingKind = 'exact' | 'prefix' | 'wildcard'
 
 interface Props {
   modelValue?: Record<string, string>
+  disabledRules?: Record<string, boolean>
+  reasoningEfforts?: Record<string, string>
+  supportsOneM?: Record<string, boolean>
   missPolicy?: ModelMappingMissPolicy
   passthroughPatterns?: string[]
   platform?: CLIPlatform
+  toggleSaving?: boolean
+  showSupportsOneM?: boolean
 }
 
 interface Emits {
   (e: 'update:modelValue', value: Record<string, string>): void
+  (e: 'update:disabledRules', value: Record<string, boolean>): void
+  (e: 'update:reasoningEfforts', value: Record<string, string>): void
+  (e: 'update:supportsOneM', value: Record<string, boolean>): void
   (e: 'update:missPolicy', value: ModelMappingMissPolicy): void
   (e: 'update:passthroughPatterns', value: string[]): void
+  (e: 'toggleRule', key: string, enabled: boolean): void
 }
 
 const props = defineProps<Props>()
@@ -314,18 +374,26 @@ const { t } = useI18n()
 
 const mappingList = computed(() => {
   if (!props.modelValue) return []
-  return Object.entries(props.modelValue).map(([key, value]) => ({ key, value }))
+  return Object.entries(props.modelValue).map(([key, value]) => ({
+    key,
+    value,
+    enabled: props.disabledRules?.[key] !== true,
+    reasoningEffort: `${props.reasoningEfforts?.[key] ?? ''}`.trim(),
+    supportsOneM: props.supportsOneM?.[key] === true,
+  }))
 })
 
 const newKey = ref('')
 const newValue = ref('')
+const newReasoningEffort = ref('')
+const newSupportsOneM = ref(false)
 const newPassthroughPattern = ref('')
 const editingOriginalKey = ref('')
 const inputError = ref('')
 const builtinModelRows = ref<ModelPricingRow[]>([])
 const builtinModelLoading = ref(false)
 const builtinModelLoadFailed = ref(false)
-const valueInputRef = ref<InstanceType<typeof BaseInput> | null>(null)
+const valueInputRef = ref<InstanceType<typeof SearchableModelInput> | null>(null)
 const helpIconRef = ref<HTMLButtonElement | null>(null)
 const helpTooltipRef = ref<HTMLElement | null>(null)
 const helpTooltipId = `model-mapping-help-tooltip-${Math.random().toString(36).slice(2, 9)}`
@@ -344,6 +412,8 @@ const HELP_TOOLTIP_VIEWPORT_MARGIN = 12
 let isHelpTooltipListening = false
 
 const isEditing = computed(() => editingOriginalKey.value !== '')
+const enabledMappingCount = computed(() => mappingList.value.filter((mapping) => mapping.enabled).length)
+const reasoningEffortOptions = ['low', 'medium', 'high', 'xhigh', 'max']
 const canSubmitMapping = computed(() => newKey.value.trim() !== '' && newValue.value.trim() !== '')
 const selectedMissPolicy = computed<ModelMappingMissPolicy>({
   get: () => props.missPolicy === 'passthrough' ? 'passthrough' : 'block',
@@ -353,6 +423,7 @@ const normalizedPassthroughPatterns = computed(() => Array.from(new Set(
   (props.passthroughPatterns || []).map((pattern) => pattern.trim()).filter(Boolean),
 )))
 const builtinModelOptions = computed(() => buildBuiltinModelOptions(builtinModelRows.value, props.platform))
+const providerModelOptions = computed(() => buildBuiltinProviderModelOptions(builtinModelRows.value))
 const builtinPickerHint = computed(() => {
   if (!props.platform) return ''
   if (builtinModelLoading.value) {
@@ -470,13 +541,14 @@ function hasConflictingKey(key: string): boolean {
 function resetDraft(): void {
   newKey.value = ''
   newValue.value = ''
+  newReasoningEffort.value = ''
+  newSupportsOneM.value = false
   editingOriginalKey.value = ''
   inputError.value = ''
 }
 
 function focusValueInput(): void {
-  const inputElement = (valueInputRef.value as any)?.$el as HTMLInputElement | undefined
-  inputElement?.focus()
+  valueInputRef.value?.focus()
 }
 
 function handleBuiltinModelSelect(): void {
@@ -484,10 +556,12 @@ function handleBuiltinModelSelect(): void {
   focusValueInput()
 }
 
-function startEditing(key: string, value: string): void {
+function startEditing(key: string, value: string, reasoningEffort: string, supportsOneM: boolean): void {
   editingOriginalKey.value = key
   newKey.value = key
   newValue.value = value
+  newReasoningEffort.value = reasoningEffort
+  newSupportsOneM.value = supportsOneM
   inputError.value = ''
 }
 
@@ -498,6 +572,7 @@ function cancelEditing(): void {
 function submitMapping(): void {
   const key = newKey.value.trim()
   const value = newValue.value.trim()
+  const reasoningEffort = newReasoningEffort.value.trim()
 
   if (!key || !value) return
 
@@ -506,19 +581,44 @@ function submitMapping(): void {
     return
   }
 
-  const updated = { ...(props.modelValue || {}) }
-  if (isEditing.value && editingOriginalKey.value !== key) {
-    delete updated[editingOriginalKey.value]
-  }
-  updated[key] = value
-  emit('update:modelValue', updated)
+  const supportsOneM = props.supportsOneM || {}
+  const declaresOneM = resolveSubmittedModelMappingSupportsOneM(
+    props.showSupportsOneM === true,
+    newSupportsOneM.value,
+    editingOriginalKey.value,
+    supportsOneM,
+  )
+
+  const updated = upsertModelMappingRule(
+    props.modelValue || {},
+    props.disabledRules || {},
+    props.reasoningEfforts || {},
+    supportsOneM,
+    editingOriginalKey.value,
+    key,
+    value,
+    reasoningEffort,
+    declaresOneM,
+  )
+  emit('update:modelValue', updated.modelMappings)
+  emit('update:disabledRules', updated.disabledRules)
+  emit('update:reasoningEfforts', updated.reasoningEfforts)
+  emit('update:supportsOneM', updated.supportsOneM)
   resetDraft()
 }
 
 function removeMapping(key: string): void {
-  const updated = { ...(props.modelValue || {}) }
-  delete updated[key]
-  emit('update:modelValue', updated)
+  const updated = removeModelMappingRule(
+    props.modelValue || {},
+    props.disabledRules || {},
+    props.reasoningEfforts || {},
+    props.supportsOneM || {},
+    key,
+  )
+  emit('update:modelValue', updated.modelMappings)
+  emit('update:disabledRules', updated.disabledRules)
+  emit('update:reasoningEfforts', updated.reasoningEfforts)
+  emit('update:supportsOneM', updated.supportsOneM)
 
   if (editingOriginalKey.value === key) {
     resetDraft()
@@ -528,6 +628,10 @@ function removeMapping(key: string): void {
   if (!hasConflictingKey(newKey.value.trim())) {
     inputError.value = ''
   }
+}
+
+function toggleMapping(key: string, enabled: boolean): void {
+  emit('toggleRule', key, enabled)
 }
 
 function addPassthroughPattern(): void {
@@ -561,7 +665,7 @@ async function loadBuiltinModelRows(): Promise<void> {
   }
 }
 
-watch([newKey, newValue], () => {
+watch([newKey, newValue, newReasoningEffort, newSupportsOneM], () => {
   inputError.value = ''
 })
 
@@ -576,10 +680,8 @@ watch(() => props.modelValue, () => {
   }
 }, { deep: true })
 
-watch(() => props.platform, (platform) => {
-  if (platform) {
-    void loadBuiltinModelRows()
-  }
+watch(() => props.platform, () => {
+  void loadBuiltinModelRows()
 }, { immediate: true })
 
 onBeforeUnmount(() => {
@@ -742,6 +844,10 @@ html.dark .model-mapping-help-tooltip {
   box-shadow: inset 3px 0 0 var(--mac-accent);
 }
 
+.mapping-row.is-disabled .mapping-content {
+  opacity: 0.52;
+}
+
 .mapping-content {
   display: flex;
   align-items: center;
@@ -833,10 +939,74 @@ html.dark .mapping-type--wildcard {
   color: var(--mac-accent);
 }
 
+.mapping-effort {
+  flex-shrink: 0;
+  min-width: 68px;
+  max-width: min(180px, 35%);
+  overflow: hidden;
+  padding: 4px 8px;
+  border: 1px solid color-mix(in srgb, var(--mac-accent) 34%, var(--mac-border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mac-accent) 10%, transparent);
+  color: var(--mac-accent);
+  font-family: 'SF Mono', 'Menlo', 'Monaco', 'Courier New', monospace;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  line-height: 1.2;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mapping-effort.is-passthrough {
+  border-color: color-mix(in srgb, var(--mac-border) 86%, transparent);
+  background: color-mix(in srgb, var(--mac-surface-strong) 72%, transparent);
+  color: var(--mapping-muted);
+}
+
+.mapping-one-m-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 34px;
+  min-height: 24px;
+  padding: 4px 8px;
+  border: 1px solid color-mix(in srgb, #059669 38%, var(--mac-border));
+  border-radius: 6px;
+  background: color-mix(in srgb, #10b981 11%, transparent);
+  color: #047857;
+  font-size: 0.6875rem;
+  font-weight: 750;
+  line-height: 1;
+}
+
+html.dark .mapping-one-m-badge {
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.34);
+  background: rgba(16, 185, 129, 0.1);
+}
+
 .mapping-arrow,
 .input-arrow {
   flex-shrink: 0;
   color: color-mix(in srgb, var(--mac-text-secondary) 62%, transparent);
+}
+
+.mapping-row-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.mapping-rule-switch {
+  flex-shrink: 0;
+}
+
+.mapping-rule-switch:has(input:disabled) {
+  cursor: wait;
+  opacity: 0.58;
 }
 
 .mapping-row-actions {
@@ -914,9 +1084,39 @@ html.dark .mapping-type--wildcard {
 
 .mapping-input-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.1fr) auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1.05fr) auto minmax(0, 0.95fr) minmax(128px, 0.55fr) auto;
   gap: 12px;
   align-items: center;
+}
+
+.mapping-input-row.has-one-m {
+  grid-template-columns: minmax(0, 1.05fr) auto minmax(0, 0.95fr) minmax(128px, 0.55fr) minmax(128px, auto) auto;
+}
+
+.mapping-one-m-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 128px;
+  min-height: 36px;
+  color: var(--mac-text-secondary);
+  font-size: 0.75rem;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mapping-one-m-option input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--mac-accent);
+  cursor: pointer;
+}
+
+.mapping-one-m-option input:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--mac-accent) 72%, transparent);
+  outline-offset: 2px;
 }
 
 .mapping-field {
@@ -945,6 +1145,16 @@ html.dark .mapping-type--wildcard {
 
 .mapping-field--key :deep(.searchable-model-input__field) {
   padding-right: 34px;
+}
+
+.mapping-field--effort :deep(.searchable-model-input__field) {
+  padding-right: 34px;
+}
+
+.mapping-field--effort :deep(.searchable-model-input__button) {
+  width: 24px;
+  height: 24px;
+  right: 7px;
 }
 
 .mapping-actions {
@@ -1195,6 +1405,10 @@ html.dark .mapping-type--wildcard {
     gap: 8px;
   }
 
+  .mapping-effort {
+    max-width: 100%;
+  }
+
   .mapping-models {
     width: 100%;
     grid-template-columns: minmax(0, 1fr);
@@ -1214,6 +1428,14 @@ html.dark .mapping-type--wildcard {
 @media (max-width: 720px) {
   .mapping-input-row {
     grid-template-columns: 1fr;
+  }
+
+  .mapping-input-row.has-one-m {
+    grid-template-columns: 1fr;
+  }
+
+  .mapping-one-m-option {
+    width: 100%;
   }
 
   .input-arrow {

@@ -2,6 +2,7 @@ package services
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,6 +39,9 @@ const (
 	defaultHeatmapIntensityL1             = 25
 	defaultHeatmapIntensityL2             = 50
 	defaultHeatmapIntensityL3             = 75
+	defaultLogsRefreshIntervalSeconds     = 30
+	claudeProxyAuthFieldAuthToken         = "auth_token"
+	claudeProxyAuthFieldAPIKey            = "api_key"
 	minHeatmapIntensityStop               = 1
 	maxHeatmapIntensityStop               = 99
 	budgetCycleModeDaily                  = "daily"
@@ -90,12 +95,14 @@ type AppSettings struct {
 	AutoStart                        bool                                     `json:"auto_start"`
 	AutoUpdate                       bool                                     `json:"auto_update"`
 	UpdateHistoryKeepCount           int                                      `json:"update_history_keep_count"` // 更新包历史保留数量
+	LogsRefreshIntervalSeconds       int                                      `json:"logs_refresh_interval_seconds"`
 	AutoConnectivityTest             bool                                     `json:"auto_connectivity_test"`
 	EnableSwitchNotify               bool                                     `json:"enable_switch_notify"` // 供应商切换通知开关
 	EnableRoundRobin                 bool                                     `json:"enable_round_robin"`   // 同 Level 轮询负载均衡开关（默认关闭）
 	ClaudeModelRoutingEnabled        bool                                     `json:"claude_model_routing_enabled"`
 	ClaudeModelAggregationEnabled    bool                                     `json:"claude_model_aggregation_enabled"`
 	ClaudeModelMetadataMergeStrategy string                                   `json:"claude_model_metadata_merge_strategy"`
+	ClaudeProxyAuthField             string                                   `json:"claude_proxy_auth_field"`
 	PreserveCodexOfficialAuth        bool                                     `json:"preserve_codex_official_auth_on_switch"`
 	UnifyCodexSessionHistory         bool                                     `json:"unify_codex_session_history"`
 	UnifyCodexMigrateExisting        bool                                     `json:"unify_codex_migrate_existing"`
@@ -186,11 +193,46 @@ type BudgetQuotaAdjustments struct {
 }
 
 type AppSettingsService struct {
-	path               string
-	mu                 sync.Mutex
-	autoStartService   *AutoStartService
-	codexSettings      *CodexSettingsService
-	claudeModelRouting *ClaudeModelRoutingService
+	path                string
+	mu                  sync.Mutex
+	autoStartService    *AutoStartService
+	codexSettings       *CodexSettingsService
+	claudeSettings      *ClaudeSettingsService
+	claudeModelRouting  *ClaudeModelRoutingService
+	snapshot            atomic.Value
+	fingerprintMu       sync.Mutex
+	fingerprint         [sha256.Size]byte
+	fingerprintExists   bool
+	snapshotStop        chan struct{}
+	snapshotDone        chan struct{}
+	snapshotLifecycleMu sync.Mutex
+	snapshotStarted     bool
+	snapshotStopped     bool
+}
+
+func cloneAppSettings(settings AppSettings) AppSettings {
+	cloned := settings
+	cloned.HomeProviderTabs = append([]string(nil), settings.HomeProviderTabs...)
+	if settings.ProviderConcurrencyLimits != nil {
+		cloned.ProviderConcurrencyLimits = make(map[string]bool, len(settings.ProviderConcurrencyLimits))
+		for key, value := range settings.ProviderConcurrencyLimits {
+			cloned.ProviderConcurrencyLimits[key] = value
+		}
+	}
+	if settings.ProviderQuotaQueryPresetCodes != nil {
+		cloned.ProviderQuotaQueryPresetCodes = make(map[string]string, len(settings.ProviderQuotaQueryPresetCodes))
+		for key, value := range settings.ProviderQuotaQueryPresetCodes {
+			cloned.ProviderQuotaQueryPresetCodes[key] = value
+		}
+	}
+	if settings.ProviderQuotaQueryPresets != nil {
+		cloned.ProviderQuotaQueryPresets = make(map[string]ProviderQuotaQueryPresetGroup, len(settings.ProviderQuotaQueryPresets))
+		for key, group := range settings.ProviderQuotaQueryPresets {
+			group.Items = append([]ProviderQuotaQueryPresetEntry(nil), group.Items...)
+			cloned.ProviderQuotaQueryPresets[key] = group
+		}
+	}
+	return cloned
 }
 
 func NewAppSettingsService(autoStartService *AutoStartService) *AppSettingsService {
@@ -216,9 +258,111 @@ func NewAppSettingsService(autoStartService *AutoStartService) *AppSettingsServi
 		}
 	}
 
-	return &AppSettingsService{
+	service := &AppSettingsService{
 		path:             newPath,
 		autoStartService: autoStartService,
+		snapshotStop:     make(chan struct{}),
+		snapshotDone:     make(chan struct{}),
+	}
+	service.mu.Lock()
+	settings, loadErr := service.loadLocked()
+	service.mu.Unlock()
+	if loadErr != nil {
+		fmt.Printf("[AppSettings] 加载设置快照失败，使用默认值: %v\n", loadErr)
+		settings = service.defaultSettings()
+	}
+	service.snapshot.Store(cloneAppSettings(settings))
+	service.refreshFingerprint()
+	return service
+}
+
+func (as *AppSettingsService) Start() error {
+	if as == nil {
+		return nil
+	}
+	as.snapshotLifecycleMu.Lock()
+	defer as.snapshotLifecycleMu.Unlock()
+	if as.snapshotStarted || as.snapshotStopped {
+		return nil
+	}
+	as.snapshotStarted = true
+	go as.watchSnapshot()
+	return nil
+}
+
+func (as *AppSettingsService) Stop() error {
+	if as == nil || as.snapshotStop == nil {
+		return nil
+	}
+	as.snapshotLifecycleMu.Lock()
+	started := as.snapshotStarted
+	if !as.snapshotStopped {
+		as.snapshotStopped = true
+		if started {
+			close(as.snapshotStop)
+		}
+	}
+	as.snapshotLifecycleMu.Unlock()
+	if started {
+		<-as.snapshotDone
+	}
+	return nil
+}
+
+func (as *AppSettingsService) refreshFingerprint() {
+	data, err := os.ReadFile(as.path)
+	exists := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		return
+	}
+	fingerprint := sha256.Sum256(data)
+	as.fingerprintMu.Lock()
+	as.fingerprint = fingerprint
+	as.fingerprintExists = exists
+	as.fingerprintMu.Unlock()
+}
+
+func (as *AppSettingsService) watchSnapshot() {
+	defer close(as.snapshotDone)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			as.reloadSnapshotIfChanged()
+		case <-as.snapshotStop:
+			return
+		}
+	}
+}
+
+func (as *AppSettingsService) reloadSnapshotIfChanged() {
+	data, err := os.ReadFile(as.path)
+	exists := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		return
+	}
+	fingerprint := sha256.Sum256(data)
+	as.fingerprintMu.Lock()
+	unchanged := as.fingerprintExists == exists && as.fingerprint == fingerprint
+	as.fingerprintMu.Unlock()
+	if unchanged {
+		return
+	}
+	previous, _ := as.GetAppSettings()
+
+	as.mu.Lock()
+	settings, loadErr := as.loadLocked()
+	routing := as.claudeModelRouting
+	as.mu.Unlock()
+	if loadErr != nil {
+		fmt.Printf("[AppSettings] 外部设置解析失败，继续使用上一份快照: %v\n", loadErr)
+		return
+	}
+	as.snapshot.Store(cloneAppSettings(settings))
+	as.refreshFingerprint()
+	if routing != nil && claudeModelRoutingSettingsChanged(previous, settings) {
+		routing.HandleSettingsChanged(previous, settings)
 	}
 }
 
@@ -226,6 +370,12 @@ func (as *AppSettingsService) BindCodexSettingsService(codexSettings *CodexSetti
 	as.mu.Lock()
 	defer as.mu.Unlock()
 	as.codexSettings = codexSettings
+}
+
+func (as *AppSettingsService) BindClaudeSettingsService(claudeSettings *ClaudeSettingsService) {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	as.claudeSettings = claudeSettings
 }
 
 func (as *AppSettingsService) BindClaudeModelRoutingService(routing *ClaudeModelRoutingService) {
@@ -348,12 +498,14 @@ func (as *AppSettingsService) defaultSettings() AppSettings {
 		AutoStart:                        autoStartEnabled,
 		AutoUpdate:                       true, // 默认开启自动更新
 		UpdateHistoryKeepCount:           defaultUpdateHistoryKeepCount,
+		LogsRefreshIntervalSeconds:       defaultLogsRefreshIntervalSeconds,
 		AutoConnectivityTest:             true,  // 默认开启自动可用性监控（开箱即用）
 		EnableSwitchNotify:               true,  // 默认开启切换通知
 		EnableRoundRobin:                 false, // 默认关闭轮询（使用顺序降级）
 		ClaudeModelRoutingEnabled:        false,
 		ClaudeModelAggregationEnabled:    false,
 		ClaudeModelMetadataMergeStrategy: "aggressive",
+		ClaudeProxyAuthField:             claudeProxyAuthFieldAuthToken,
 		PreserveCodexOfficialAuth:        false,
 		UnifyCodexSessionHistory:         false,
 		UnifyCodexMigrateExisting:        false,
@@ -427,6 +579,24 @@ func normalizeClaudeModelRoutingSettings(settings *AppSettings) {
 		settings.ClaudeModelMetadataMergeStrategy = "conservative"
 	default:
 		settings.ClaudeModelMetadataMergeStrategy = "aggressive"
+	}
+}
+
+func normalizeClaudeProxyAuthField(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case claudeProxyAuthFieldAPIKey:
+		return claudeProxyAuthFieldAPIKey
+	default:
+		return claudeProxyAuthFieldAuthToken
+	}
+}
+
+func normalizeLogsRefreshIntervalSeconds(seconds int) int {
+	switch seconds {
+	case 0, 5, 10, 30, 60:
+		return seconds
+	default:
+		return defaultLogsRefreshIntervalSeconds
 	}
 }
 
@@ -557,24 +727,27 @@ func normalizeProviderQuotaQueryPresets(settings *AppSettings) {
 
 // GetAppSettings returns the persisted app settings or defaults if the file does not exist.
 func (as *AppSettingsService) GetAppSettings() (AppSettings, error) {
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	return as.loadLocked()
+	if value := as.snapshot.Load(); value != nil {
+		return cloneAppSettings(value.(AppSettings)), nil
+	}
+	return as.defaultSettings(), nil
 }
 
 // SaveAppSettings persists the provided settings to disk.
 func (as *AppSettingsService) SaveAppSettings(settings AppSettings) (AppSettings, error) {
 	as.mu.Lock()
 	defer as.mu.Unlock()
-	previous, _ := as.loadLocked()
+	previous, _ := as.GetAppSettings()
 	settings.HeatmapGranularity = normalizeHeatmapGranularity(settings.HeatmapGranularity)
 	settings.HomeProviderTabs = normalizeHomeProviderTabs(settings.HomeProviderTabs)
 	normalizeHeatmapDisplaySettings(&settings)
 	normalizeBudgetSettings(&settings)
 	settings.UpdateHistoryKeepCount = normalizeUpdateHistoryKeepCount(settings.UpdateHistoryKeepCount)
+	settings.LogsRefreshIntervalSeconds = normalizeLogsRefreshIntervalSeconds(settings.LogsRefreshIntervalSeconds)
 	normalizeProviderConcurrencyLimits(&settings)
 	normalizeProviderQuotaQueryPresets(&settings)
 	normalizeClaudeModelRoutingSettings(&settings)
+	settings.ClaudeProxyAuthField = normalizeClaudeProxyAuthField(settings.ClaudeProxyAuthField)
 
 	// 同步开机自启动状态
 	if as.autoStartService != nil {
@@ -607,9 +780,34 @@ func (as *AppSettingsService) SaveAppSettings(settings AppSettings) (AppSettings
 			}()
 		}
 	}
+	if as.claudeSettings != nil && previous.ClaudeProxyAuthField != settings.ClaudeProxyAuthField {
+		if err := as.claudeSettings.ReapplyProxyAuthField(settings.ClaudeProxyAuthField); err != nil {
+			if rollbackErr := as.saveLocked(previous); rollbackErr != nil {
+				return settings, fmt.Errorf("%w；回滚应用设置失败: %v", err, rollbackErr)
+			}
+			return settings, err
+		}
+	}
 	if as.claudeModelRouting != nil && claudeModelRoutingSettingsChanged(previous, settings) {
 		as.claudeModelRouting.HandleSettingsChanged(previous, settings)
 	}
+	as.snapshot.Store(cloneAppSettings(settings))
+	as.refreshFingerprint()
+	return settings, nil
+}
+
+// SetLogsRefreshInterval persists only the logs refresh preference.
+func (as *AppSettingsService) SetLogsRefreshInterval(seconds int) (AppSettings, error) {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+
+	settings, _ := as.GetAppSettings()
+	settings.LogsRefreshIntervalSeconds = normalizeLogsRefreshIntervalSeconds(seconds)
+	if err := as.saveLocked(settings); err != nil {
+		return settings, err
+	}
+	as.snapshot.Store(cloneAppSettings(settings))
+	as.refreshFingerprint()
 	return settings, nil
 }
 
@@ -667,9 +865,11 @@ func (as *AppSettingsService) loadLocked() (AppSettings, error) {
 	settings.HomeProviderTabs = normalizeHomeProviderTabs(settings.HomeProviderTabs)
 	normalizeBudgetSettings(&settings)
 	settings.UpdateHistoryKeepCount = normalizeUpdateHistoryKeepCount(settings.UpdateHistoryKeepCount)
+	settings.LogsRefreshIntervalSeconds = normalizeLogsRefreshIntervalSeconds(settings.LogsRefreshIntervalSeconds)
 	normalizeProviderConcurrencyLimits(&settings)
 	normalizeProviderQuotaQueryPresets(&settings)
 	normalizeClaudeModelRoutingSettings(&settings)
+	settings.ClaudeProxyAuthField = normalizeClaudeProxyAuthField(settings.ClaudeProxyAuthField)
 	if !routingSettingExists {
 		if err := as.saveLocked(settings); err != nil {
 			return settings, err
@@ -688,9 +888,11 @@ func (as *AppSettingsService) saveLocked(settings AppSettings) error {
 	settings.HomeProviderTabs = normalizeHomeProviderTabs(settings.HomeProviderTabs)
 	normalizeBudgetSettings(&settings)
 	settings.UpdateHistoryKeepCount = normalizeUpdateHistoryKeepCount(settings.UpdateHistoryKeepCount)
+	settings.LogsRefreshIntervalSeconds = normalizeLogsRefreshIntervalSeconds(settings.LogsRefreshIntervalSeconds)
 	normalizeProviderConcurrencyLimits(&settings)
 	normalizeProviderQuotaQueryPresets(&settings)
 	normalizeClaudeModelRoutingSettings(&settings)
+	settings.ClaudeProxyAuthField = normalizeClaudeProxyAuthField(settings.ClaudeProxyAuthField)
 	data, err := json.MarshalIndent(settings, "", "  ")
 	if err != nil {
 		return err

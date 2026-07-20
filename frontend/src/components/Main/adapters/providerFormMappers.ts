@@ -41,6 +41,49 @@ export const normalizeModelMappingMissPolicy = (value: unknown): ModelMappingMis
   return normalized === 'passthrough' ? 'passthrough' : 'block'
 }
 
+export const normalizeModelMappingReasoningEfforts = (
+  value: unknown,
+  modelMapping: Record<string, string> | undefined,
+): Record<string, string> => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const normalized: Record<string, string> = {}
+  Object.entries(value as Record<string, unknown>).forEach(([key, effort]) => {
+    const normalizedEffort = `${effort ?? ''}`.trim()
+    if (normalizedEffort && Object.prototype.hasOwnProperty.call(modelMapping || {}, key)) {
+      normalized[key] = normalizedEffort
+    }
+  })
+  return normalized
+}
+
+export const normalizeModelMappingDisabled = (
+  value: unknown,
+  modelMapping: Record<string, string> | undefined,
+): Record<string, boolean> => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const normalized: Record<string, boolean> = {}
+  Object.entries(value as Record<string, unknown>).forEach(([key, disabled]) => {
+    if (disabled === true && Object.prototype.hasOwnProperty.call(modelMapping || {}, key)) {
+      normalized[key] = true
+    }
+  })
+  return normalized
+}
+
+export const normalizeModelMappingSupports1M = (
+  value: unknown,
+  modelMapping: Record<string, string> | undefined,
+): Record<string, boolean> => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const normalized: Record<string, boolean> = {}
+  Object.entries(value as Record<string, unknown>).forEach(([key, supports1M]) => {
+    if (supports1M === true && Object.prototype.hasOwnProperty.call(modelMapping || {}, key)) {
+      normalized[key] = true
+    }
+  })
+  return normalized
+}
+
 export const normalizeProviderConcurrencyLimit = (value: unknown): number => {
   const raw = `${value ?? ''}`.trim()
   if (raw === '') return 0
@@ -114,6 +157,9 @@ export const createDefaultVendorForm = (
   anthropicCacheTTL: '',
   supportedModels: {},
   modelMapping: {},
+  modelMappingDisabled: {},
+  modelMappingReasoningEfforts: {},
+  modelMappingSupports1M: {},
   modelMappingMissPolicy: 'block',
   modelPassthroughPatterns: [],
   requestBodyOverrides: {},
@@ -164,6 +210,18 @@ export const createVendorFormFromCard = (
   anthropicCacheTTL: resolvePersistedAnthropicCacheTTL(tabId, card.apiFormat, card.anthropicCacheTTL),
   supportedModels: cloneProviderValue(card.supportedModels || {}),
   modelMapping: cloneProviderValue(card.modelMapping || {}),
+  modelMappingDisabled: normalizeModelMappingDisabled(
+    card.modelMappingDisabled,
+    card.modelMapping,
+  ),
+  modelMappingReasoningEfforts: normalizeModelMappingReasoningEfforts(
+    card.modelMappingReasoningEfforts,
+    card.modelMapping,
+  ),
+  modelMappingSupports1M: normalizeModelMappingSupports1M(
+    card.modelMappingSupports1M,
+    card.modelMapping,
+  ),
   modelMappingMissPolicy: normalizeModelMappingMissPolicy(card.modelMappingMissPolicy),
   modelPassthroughPatterns: cloneProviderValue(card.modelPassthroughPatterns || []),
   requestBodyOverrides: cloneProviderValue(card.requestBodyOverrides || {}),
@@ -254,6 +312,18 @@ export const buildNormalizedVendorForm = ({
     anthropicCacheTTL: resolvePersistedAnthropicCacheTTL(tabId, apiFormat, form.anthropicCacheTTL),
     supportedModels: cloneProviderValue(form.supportedModels || {}),
     modelMapping: cloneProviderValue(form.modelMapping || {}),
+    modelMappingDisabled: normalizeModelMappingDisabled(
+      form.modelMappingDisabled,
+      form.modelMapping,
+    ),
+    modelMappingReasoningEfforts: normalizeModelMappingReasoningEfforts(
+      form.modelMappingReasoningEfforts,
+      form.modelMapping,
+    ),
+    modelMappingSupports1M: normalizeModelMappingSupports1M(
+      form.modelMappingSupports1M,
+      form.modelMapping,
+    ),
     modelMappingMissPolicy: normalizeModelMappingMissPolicy(form.modelMappingMissPolicy),
     modelPassthroughPatterns: cloneProviderValue(form.modelPassthroughPatterns || []),
     requestBodyOverrides: cloneProviderValue(form.requestBodyOverrides || {}),
@@ -309,6 +379,18 @@ export const buildPersistedProviderFieldsFromForm = (
     anthropicCacheTTL: resolvePersistedAnthropicCacheTTL(tabId, apiFormat, form.anthropicCacheTTL),
     supportedModels: cloneProviderValue(form.supportedModels || {}),
     modelMapping: cloneProviderValue(form.modelMapping || {}),
+    modelMappingDisabled: normalizeModelMappingDisabled(
+      form.modelMappingDisabled,
+      form.modelMapping,
+    ),
+    modelMappingReasoningEfforts: normalizeModelMappingReasoningEfforts(
+      form.modelMappingReasoningEfforts,
+      form.modelMapping,
+    ),
+    modelMappingSupports1M: normalizeModelMappingSupports1M(
+      form.modelMappingSupports1M,
+      form.modelMapping,
+    ),
     modelMappingMissPolicy: normalizeModelMappingMissPolicy(form.modelMappingMissPolicy),
     modelPassthroughPatterns: cloneProviderValue(form.modelPassthroughPatterns || []),
     requestBodyOverrides: cloneProviderValue(form.requestBodyOverrides || {}),

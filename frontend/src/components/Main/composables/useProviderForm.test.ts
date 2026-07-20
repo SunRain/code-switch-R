@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { toRaw } from 'vue'
 import type { AutomationCard } from '../../../data/cards'
 import type { ProviderTab, VendorForm } from '../types'
 import { insertProviderToStatusGroup, moveProviderToStatusGroup } from '../utils/providerOrder'
@@ -10,7 +11,57 @@ vi.mock('@wailsio/runtime', () => ({
 }))
 
 import { Call } from '@wailsio/runtime'
+import {
+  normalizeModelMappingDisabled,
+  normalizeModelMappingReasoningEfforts,
+  normalizeModelMappingSupports1M,
+} from '../adapters/providerFormMappers'
 import { useProviderForm } from './useProviderForm'
+
+describe('model mapping reasoning effort normalization', () => {
+  it('keeps configured values only for existing mapping rules', () => {
+    expect(normalizeModelMappingReasoningEfforts({
+      'claude-*': ' high ',
+      orphan: 'low',
+      empty: ' ',
+    }, {
+      'claude-*': 'vendor-*',
+      empty: 'vendor-empty',
+    })).toEqual({
+      'claude-*': 'high',
+    })
+  })
+})
+
+describe('model mapping disabled state normalization', () => {
+  it('keeps only disabled entries that still have mapping rules', () => {
+    expect(normalizeModelMappingDisabled({
+      'claude-*': true,
+      'gpt-*': false,
+      orphan: true,
+    }, {
+      'claude-*': 'vendor-*',
+      'gpt-*': 'openai-*',
+    })).toEqual({
+      'claude-*': true,
+    })
+  })
+})
+
+describe('model mapping 1M state normalization', () => {
+  it('keeps only enabled entries that still have mapping rules', () => {
+    expect(normalizeModelMappingSupports1M({
+      'claude-*': true,
+      'gpt-*': false,
+      orphan: true,
+    }, {
+      'claude-*': 'vendor-*',
+      'gpt-*': 'openai-*',
+    })).toEqual({
+      'claude-*': true,
+    })
+  })
+})
 
 const createCard = (
   id: number,
@@ -310,6 +361,47 @@ describe('useProviderForm order preservation', () => {
     expect(window.dispatchEvent).not.toHaveBeenCalled()
   })
 
+  it('restores provider order when status edit persistence fails', async () => {
+    const cards = createCardRecord()
+    const first = createCard(1, { enabled: true, sortOrder: 1, enabledSortOrder: 1 })
+    const editing = createCard(2, { enabled: true, sortOrder: 2, enabledSortOrder: 2 })
+    const third = createCard(3, { enabled: true, sortOrder: 3, enabledSortOrder: 3 })
+    const disabled = createCard(4, { enabled: false, sortOrder: 1, disabledSortOrder: 1 })
+    cards.codex.push(first, editing, third, disabled)
+    const persistProviders = vi.fn().mockRejectedValue(new Error('save failed'))
+
+    const providerForm = useProviderForm({
+      initialTab: 'codex',
+      t: (key: string) => key,
+      showToast: vi.fn(),
+      getActiveTab: () => 'codex',
+      cards,
+      normalizeLevel,
+      persistProviders,
+      refreshDirectAppliedStatus: vi.fn().mockResolvedValue(undefined),
+      removeProvider: vi.fn().mockResolvedValue(undefined),
+      duplicateProvider: vi.fn().mockResolvedValue(false),
+      reloadProviders: vi.fn().mockResolvedValue(undefined),
+      moveCardToStatusGroup: (tabId, card, enabled) => moveProviderToStatusGroup(cards[tabId], card, enabled),
+      appendCardToGroup: (tabId, card) => insertProviderToStatusGroup(cards[tabId], card),
+    })
+
+    providerForm.configure(editing)
+    await expect(providerForm.submitProviderModal(createForm({
+      name: editing.name,
+      apiUrl: editing.apiUrl,
+      apiKey: editing.apiKey,
+      enabled: false,
+    }))).rejects.toThrow('save failed')
+
+    expect(cards.codex.map((card) => card.id)).toEqual([1, 2, 3, 4])
+    expect(cards.codex.map((card) => card.enabled)).toEqual([true, true, true, false])
+    expect(cards.codex.map((card) => card.sortOrder)).toEqual([1, 2, 3, 1])
+    expect(cards.codex.map((card) => card.enabledSortOrder ?? null)).toEqual([1, 2, 3, null])
+    expect(cards.codex.map((card) => card.disabledSortOrder ?? null)).toEqual([null, null, null, 1])
+    expect(toRaw(providerForm.providerModalState.card!)).toBe(cards.codex[1])
+  })
+
   it('preserves hidden OpenCode request overrides and syncs live flags from enabled on edit', async () => {
     const cards = createCardRecord()
     const original = createCard(1, {
@@ -399,7 +491,7 @@ describe('useProviderForm order preservation', () => {
     expect(persistProviders).toHaveBeenCalledWith('opencode')
   })
 
-  it('moves provider to the end of enabled group when toggled on', async () => {
+  it('moves provider to the start of enabled group when toggled on', async () => {
     const cards = createCardRecord()
     const first = createCard(1, { enabled: true, sortOrder: 1 })
     const second = createCard(2, { enabled: true, sortOrder: 2 })
@@ -425,13 +517,13 @@ describe('useProviderForm order preservation', () => {
 
     await providerForm.handleProviderEnabledChange(third, true)
 
-    expect(cards.codex.map((card) => card.id)).toEqual([1, 2, 3])
+    expect(cards.codex.map((card) => card.id)).toEqual([3, 1, 2])
     expect(cards.codex.map((card) => card.enabled)).toEqual([true, true, true])
     expect(cards.codex.map((card) => card.sortOrder)).toEqual([1, 2, 3])
     expect(persistProviders).toHaveBeenCalledWith('codex')
   })
 
-  it('restores provider to its previous disabled position when toggled off again', async () => {
+  it('moves provider to the start of disabled group when toggled off again', async () => {
     const cards = createCardRecord()
     const first = createCard(1, { enabled: true, sortOrder: 1, enabledSortOrder: 1 })
     const second = createCard(2, { enabled: false, sortOrder: 1, disabledSortOrder: 1 })
@@ -457,11 +549,11 @@ describe('useProviderForm order preservation', () => {
     })
 
     await providerForm.handleProviderEnabledChange(third, true)
-    expect(cards.codex.map((card) => card.id)).toEqual([1, 3, 2, 4])
+    expect(cards.codex.map((card) => card.id)).toEqual([3, 1, 2, 4])
 
     await providerForm.handleProviderEnabledChange(third, false)
 
-    expect(cards.codex.map((card) => card.id)).toEqual([1, 2, 3, 4])
+    expect(cards.codex.map((card) => card.id)).toEqual([1, 3, 2, 4])
     expect(cards.codex.map((card) => card.disabledSortOrder ?? null)).toEqual([null, 1, 2, 3])
     expect(persistProviders).toHaveBeenCalledTimes(2)
   })
@@ -494,6 +586,8 @@ describe('useProviderForm order preservation', () => {
       name: 'Claude Routed Provider',
       apiFormat: 'openai_responses',
       apiKey: 'claude-key',
+      modelMapping: { 'claude-*': 'vendor-*' },
+      modelMappingSupports1M: { 'claude-*': true },
     }))
 
     expect(persistProviders).toHaveBeenCalledWith('claude')
@@ -501,6 +595,7 @@ describe('useProviderForm order preservation', () => {
     expect(refreshDirectAppliedStatus).not.toHaveBeenCalled()
     expect(showToast).toHaveBeenCalledWith('components.main.directApply.requiresHostedRouting', 'warning')
     expect(cards.claude[0]?.apiFormat).toBe('openai_responses')
+    expect(cards.claude[0]?.modelMappingSupports1M).toEqual({ 'claude-*': true })
   })
 
   it('persists Anthropic cache TTL only for native Claude providers', async () => {
@@ -541,5 +636,68 @@ describe('useProviderForm order preservation', () => {
 
     expect(cards.claude[1]?.apiFormat).toBe('openai_chat')
     expect(cards.claude[1]?.anthropicCacheTTL).toBe('')
+  })
+
+  it('persists only the selected model mapping disabled state immediately', async () => {
+    const cards = createCardRecord()
+    const card = createCard(1, {
+      modelMapping: { 'claude-*': 'vendor-*' },
+      modelMappingDisabled: {},
+    })
+    cards.claude.push(card)
+    const persistProviders = vi.fn().mockResolvedValue(undefined)
+    const providerForm = useProviderForm({
+      initialTab: 'claude',
+      t: (key: string) => key,
+      showToast: vi.fn(),
+      getActiveTab: () => 'claude',
+      cards,
+      normalizeLevel,
+      persistProviders,
+      refreshDirectAppliedStatus: vi.fn().mockResolvedValue(undefined),
+      removeProvider: vi.fn().mockResolvedValue(undefined),
+      duplicateProvider: vi.fn().mockResolvedValue(false),
+      reloadProviders: vi.fn().mockResolvedValue(undefined),
+      moveCardToStatusGroup: (tabId, target, enabled) => moveProviderToStatusGroup(cards[tabId], target, enabled),
+      appendCardToGroup: (tabId, target) => insertProviderToStatusGroup(cards[tabId], target),
+    })
+
+    providerForm.openEditModal(card)
+    await providerForm.persistModelMappingRuleEnabled('claude-*', false)
+
+    expect(card.modelMappingDisabled).toEqual({ 'claude-*': true })
+    expect(persistProviders).toHaveBeenCalledWith('claude')
+
+    await providerForm.persistModelMappingRuleEnabled('claude-*', true)
+    expect(card.modelMappingDisabled).toEqual({})
+  })
+
+  it('rolls back model mapping disabled state when immediate persistence fails', async () => {
+    const cards = createCardRecord()
+    const card = createCard(1, {
+      modelMapping: { 'claude-*': 'vendor-*' },
+      modelMappingDisabled: {},
+    })
+    cards.claude.push(card)
+    const persistProviders = vi.fn().mockRejectedValue(new Error('save failed'))
+    const providerForm = useProviderForm({
+      initialTab: 'claude',
+      t: (key: string) => key,
+      showToast: vi.fn(),
+      getActiveTab: () => 'claude',
+      cards,
+      normalizeLevel,
+      persistProviders,
+      refreshDirectAppliedStatus: vi.fn().mockResolvedValue(undefined),
+      removeProvider: vi.fn().mockResolvedValue(undefined),
+      duplicateProvider: vi.fn().mockResolvedValue(false),
+      reloadProviders: vi.fn().mockResolvedValue(undefined),
+      moveCardToStatusGroup: (tabId, target, enabled) => moveProviderToStatusGroup(cards[tabId], target, enabled),
+      appendCardToGroup: (tabId, target) => insertProviderToStatusGroup(cards[tabId], target),
+    })
+
+    providerForm.openEditModal(card)
+    await expect(providerForm.persistModelMappingRuleEnabled('claude-*', false)).rejects.toThrow('save failed')
+    expect(card.modelMappingDisabled).toEqual({})
   })
 })

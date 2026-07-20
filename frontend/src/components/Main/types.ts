@@ -58,6 +58,9 @@ export type VendorForm = {
   anthropicCacheTTL?: '' | '5m' | '1h'
   supportedModels?: Record<string, boolean>
   modelMapping?: Record<string, string>
+  modelMappingDisabled?: Record<string, boolean>
+  modelMappingReasoningEfforts?: Record<string, string>
+  modelMappingSupports1M?: Record<string, boolean>
   modelMappingMissPolicy?: ModelMappingMissPolicy
   modelPassthroughPatterns?: string[]
   requestBodyOverrides?: Record<string, any>
@@ -176,11 +179,25 @@ export type ProviderConcurrencyRequestView = {
   providerId: string
   providerName: string
   userAgent?: string
+  requestedModel?: string
   model?: string
+  mappedModel?: string
+  modelMappingPattern?: string
+  modelMappingTarget?: string
+  modelOverride?: string
+  modelRouteCaptured?: boolean
+  parameters?: ProviderConcurrencyRequestParameterView[]
   endpoint?: string
   isStream?: boolean
   startedAt: number
   durationMs: number
+}
+
+export type ProviderConcurrencyRequestParameterView = {
+  key: 'reasoning_effort' | 'max_output_tokens'
+  requestedValue?: string
+  actualValue?: string
+  source?: 'request' | 'request_body_override' | 'model_mapping' | ''
 }
 
 

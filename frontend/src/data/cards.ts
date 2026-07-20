@@ -21,14 +21,20 @@ export type AutomationCard = {
   anthropicCacheTTL?: '' | '5m' | '1h'
   // 隐藏排序字段：仅控制启用组 / 未启用组内部顺序
   sortOrder?: number
-  // 记忆启用组内顺序，切回启用时优先恢复到这里
+  // 持久化启用组内顺序
   enabledSortOrder?: number
-  // 记忆未启用组内顺序，切回未启用时优先恢复到这里
+  // 持久化未启用组内顺序
   disabledSortOrder?: number
   // 模型白名单：声明 provider 支持的模型（精确或通配符）
   supportedModels?: Record<string, boolean>
   // 模型映射：external model -> internal model
   modelMapping?: Record<string, string>
+  // 已关闭的模型映射：模型映射 key -> true
+  modelMappingDisabled?: Record<string, boolean>
+  // 模型映射思考强度：模型映射 key -> 强制思考强度
+  modelMappingReasoningEfforts?: Record<string, string>
+  // 模型映射 1M 上下文声明：模型映射 key -> true
+  modelMappingSupports1M?: Record<string, boolean>
   // 模型映射未命中策略：默认拦截；也可按原模型名透传
   modelMappingMissPolicy?: ModelMappingMissPolicy
   // 模型路由开启时允许原样透传的请求模型规则

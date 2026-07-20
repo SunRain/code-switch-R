@@ -1,6 +1,6 @@
 package main
 
-const AppVersion = "v2.8.94"
+const AppVersion = "v2.9.06"
 
 type VersionService struct {
 	version string

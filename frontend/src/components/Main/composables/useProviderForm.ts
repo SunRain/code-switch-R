@@ -205,7 +205,7 @@ export function useProviderForm(options: UseProviderFormOptions) {
 
     if (editingCard) {
       const previousEnabled = editingCard.enabled
-      const previousSnapshot = JSON.parse(JSON.stringify(editingCard)) as AutomationCard
+      const previousCards = cloneAutomationCards(list)
 
       Object.assign(editingCard, {
         name: form.name || editingCard.name,
@@ -221,10 +221,8 @@ export function useProviderForm(options: UseProviderFormOptions) {
       try {
         await persistProviders(tabId)
       } catch (error) {
-        Object.assign(editingCard, previousSnapshot)
-        if (previousEnabled !== providerFields.enabled) {
-          moveCardToStatusGroup(tabId, editingCard, previousEnabled)
-        }
+        restoreCards(list, previousCards)
+        providerModalState.card = list.find((card) => card.id === editingCard.id) ?? null
         throw error
       }
     } else {
@@ -320,6 +318,27 @@ export function useProviderForm(options: UseProviderFormOptions) {
     }
   }
 
+  const persistModelMappingRuleEnabled = async (key: string, enabled: boolean) => {
+    const card = providerModalState.card
+    if (!card?.modelMapping || !Object.prototype.hasOwnProperty.call(card.modelMapping, key)) return
+
+    const previousDisabled = { ...(card.modelMappingDisabled || {}) }
+    const nextDisabled = { ...previousDisabled }
+    if (enabled) {
+      delete nextDisabled[key]
+    } else {
+      nextDisabled[key] = true
+    }
+    card.modelMappingDisabled = nextDisabled
+
+    try {
+      await persistProviders(providerModalState.tabId)
+    } catch (error) {
+      card.modelMappingDisabled = previousDisabled
+      throw error
+    }
+  }
+
   return {
     modelListModalOpen,
     modelListModalProvider,
@@ -353,5 +372,6 @@ export function useProviderForm(options: UseProviderFormOptions) {
     confirmRemove,
     handleDuplicate,
     handleProviderEnabledChange,
+    persistModelMappingRuleEnabled,
   }
 }

@@ -4,8 +4,8 @@ frontend/dist
 .task
 bin
 CLAUDE.md
-.ace-tool/
 /.cache/
 /codeswitch
+/test_*.exe
 ONBOARDING.md
 .idea/

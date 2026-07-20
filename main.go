@@ -134,6 +134,9 @@ func main() {
 	modelPricingService.BindClaudeModelRoutingService(claudeModelRoutingService)
 	notificationService := services.NewNotificationService(appSettings) // 通知服务
 	blacklistService := services.NewBlacklistService(settingsService, notificationService)
+	settingsService.BindBlacklistInvalidator(func() {
+		blacklistService.RefreshRuntimeSnapshot()
+	})
 	geminiService := services.NewGeminiService("127.0.0.1:18100")
 	openCodeService := services.NewOpenCodeService()
 	codexOAuthService := services.NewCodexOAuthService(providerService)
@@ -142,10 +145,23 @@ func main() {
 	providerRelay.BindClaudeModelRoutingService(claudeModelRoutingService)
 	providerConcurrencyService := services.NewProviderConcurrencyService(providerRelay)
 	providerRelayStateService := services.NewProviderRelayStateService(providerRelay)
-	claudeSettings := services.NewClaudeSettingsService(providerRelay.Addr())
+	claudeSettings := services.NewClaudeSettingsService(providerRelay.Addr(), appSettings)
 	codexSettings := services.NewCodexSettingsService(providerRelay.Addr())
+	appSettings.BindClaudeSettingsService(claudeSettings)
 	appSettings.BindCodexSettingsService(codexSettings)
-	cliConfigService := services.NewCliConfigService(providerRelay.Addr())
+	if err := claudeSettings.ReconcileProxyAuthField(); err != nil {
+		log.Printf("修复 Claude 代理认证字段失败: %v", err)
+	}
+	if err := providerService.Start(); err != nil {
+		log.Fatalf("供应商快照服务启动失败: %v", err)
+	}
+	if err := appSettings.Start(); err != nil {
+		log.Fatalf("应用设置快照服务启动失败: %v", err)
+	}
+	if err := blacklistService.Start(); err != nil {
+		log.Fatalf("黑名单快照服务启动失败: %v", err)
+	}
+	cliConfigService := services.NewCliConfigService(providerRelay.Addr(), appSettings)
 	logService := services.NewLogService(modelPricingService)
 	updateService := services.NewUpdateService(AppVersion)
 	mcpService := services.NewMCPService()
@@ -191,6 +207,32 @@ func main() {
 		}
 		if err := providerRelay.Start(); err != nil {
 			log.Printf("provider relay start error: %v", err)
+		}
+	}()
+
+	// 会话用量首次异步同步，之后每分钟仅处理发生变化的文件。
+	sessionUsageStopChan := make(chan struct{})
+	go func() {
+		runSync := func() {
+			result, err := logService.SyncLocalSessionUsage()
+			if err != nil {
+				log.Printf("会话用量同步失败: %v", err)
+				return
+			}
+			for _, syncErr := range result.Errors {
+				log.Printf("会话用量部分同步失败: %s", syncErr)
+			}
+		}
+		runSync()
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				runSync()
+			case <-sessionUsageStopChan:
+				return
+			}
 		}
 	}()
 
@@ -299,6 +341,7 @@ func main() {
 
 		// 1. 停止黑名单定时器
 		close(blacklistStopChan)
+		close(sessionUsageStopChan)
 
 		// 2. 停止健康检查轮询
 		healthCheckService.StopBackgroundPolling()
@@ -311,6 +354,9 @@ func main() {
 		// 4. 停止代理服务器
 		_ = providerRelay.Stop()
 		claudeModelRoutingService.Stop()
+		_ = blacklistService.Stop()
+		_ = appSettings.Stop()
+		_ = providerService.Stop()
 
 		// 5. 优雅关闭数据库写入队列（10秒超时，双队列架构）
 		if err := services.ShutdownGlobalDBQueue(10 * time.Second); err != nil {
@@ -327,6 +373,7 @@ func main() {
 				stats2.SuccessWrites, stats2.FailedWrites, stats2.AvgLatencyMs, stats2.BatchCommits)
 		}
 
+		_ = consoleService.Stop()
 		log.Println("✅ 所有后台服务已停止")
 	})
 

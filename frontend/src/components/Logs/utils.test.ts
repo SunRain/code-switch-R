@@ -2,15 +2,30 @@ import { describe, expect, it } from 'vitest'
 import type { ModelUsageStat, RequestLog } from '../../services/logs'
 import {
   buildModelShareRows,
+  buildLogsInfoTooltipLabels,
+  buildStreamDiagnosticTooltipDetailData,
   formatCurrencyParts,
+  formatPreciseCurrency,
   formatFirstTokenDuration,
   formatModelShareTooltipLabel,
+  formatReasoningEffortSource,
   formatTokensPerSecond,
+  isSessionRequestLog,
   normalizeReasoningEffortDisplay,
   resolveReasoningEffortTone,
 } from './utils'
 
 const MODEL_SHARE_COLORS = ['#818cf8', '#fb923c', '#34d399', '#60a5fa'] as const
+
+describe('isSessionRequestLog', () => {
+  it('only disables payload details for imported session records', () => {
+    expect(isSessionRequestLog({ data_source: 'session_log' })).toBe(true)
+    expect(isSessionRequestLog({ data_source: 'codex_session' })).toBe(true)
+    expect(isSessionRequestLog({ data_source: 'gemini_session' })).toBe(true)
+    expect(isSessionRequestLog({ data_source: 'proxy' })).toBe(false)
+    expect(isSessionRequestLog({})).toBe(false)
+  })
+})
 
 const createModelUsageStat = (overrides: Partial<ModelUsageStat> = {}): ModelUsageStat => ({
   model: 'model-a',
@@ -94,12 +109,29 @@ describe('formatCurrencyParts', () => {
   })
 })
 
+describe('formatPreciseCurrency', () => {
+  it('keeps six decimal places for small per-request costs', () => {
+    expect(formatPreciseCurrency(0.0000124)).toBe('$0.000012')
+    expect(formatPreciseCurrency(undefined)).toBe('$0.000000')
+  })
+})
+
 describe('reasoning effort helpers', () => {
   it('normalizes and tones reasoning effort values', () => {
     expect(normalizeReasoningEffortDisplay('x-high')).toBe('xhigh')
     expect(normalizeReasoningEffortDisplay('MAX')).toBe('max')
     expect(resolveReasoningEffortTone('low')).toBe('low')
     expect(resolveReasoningEffortTone('unknown')).toBe('unknown')
+  })
+
+  it('formats reasoning effort sources and historical missing values', () => {
+    const labels = buildLogsInfoTooltipLabels((key) => key)
+    expect(formatReasoningEffortSource('model_mapping', labels)).toBe(
+      'components.logs.table.reasoningEffortSourceValues.modelMapping',
+    )
+    expect(formatReasoningEffortSource('', labels)).toBe(
+      'components.logs.table.tooltipValues.missing',
+    )
   })
 })
 
@@ -147,5 +179,50 @@ describe('formatFirstTokenDuration', () => {
       is_stream: false,
       first_token_sec: 1.23,
     } as RequestLog)).toBe('—')
+  })
+})
+
+describe('buildStreamDiagnosticTooltipDetailData', () => {
+  const labels = {
+    title: 'Stream diagnostics',
+    statusLabel: 'Status',
+    lastEventLabel: 'Last event',
+    compactionLabel: 'Compaction',
+    protocolLabel: 'Protocol',
+    bytesLabel: 'Bytes',
+    missingValue: 'Not recorded',
+    compactionRequested: 'Requested',
+    compactionObserved: 'Observed',
+    compactionNotObserved: 'Not observed',
+    errorKindLabels: {
+      missing_terminal: 'Missing terminal event',
+      empty_stream: 'Empty stream',
+    },
+  }
+
+  it('builds a diagnostic tooltip for an incomplete compaction stream', () => {
+    expect(buildStreamDiagnosticTooltipDetailData({
+      is_stream: true,
+      stream_error_kind: 'missing_terminal',
+      stream_last_event: 'response.output_item.done',
+      stream_compaction_requested: true,
+      stream_compaction_observed: true,
+      stream_bytes: 2048,
+      upstream_protocol: 'HTTP/2.0',
+    } as RequestLog, labels)).toEqual({
+      title: 'Stream diagnostics',
+      variant: 'stream',
+      rows: [
+        { key: 'stream-status', label: 'Status', value: 'Missing terminal event' },
+        { key: 'stream-last-event', label: 'Last event', value: 'response.output_item.done' },
+        { key: 'stream-compaction', label: 'Compaction', value: 'Requested · Observed' },
+        { key: 'stream-protocol', label: 'Protocol', value: 'HTTP/2.0' },
+        { key: 'stream-bytes', label: 'Bytes', value: '2,048' },
+      ],
+    })
+  })
+
+  it('returns null for legacy rows without stream diagnostics', () => {
+    expect(buildStreamDiagnosticTooltipDetailData({} as RequestLog, labels)).toBeNull()
   })
 })

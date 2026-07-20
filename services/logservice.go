@@ -28,8 +28,14 @@ var requestLogListSelectFields = []string{
 	"platform",
 	"model",
 	"requested_model",
+	"mapped_model",
+	"model_mapping_pattern",
+	"model_mapping_target",
+	"model_override",
+	"model_route_captured",
 	"response_model",
 	"reasoning_effort",
+	"reasoning_effort_source",
 	"user_agent",
 	"provider_id",
 	"provider",
@@ -45,6 +51,20 @@ var requestLogListSelectFields = []string{
 	"is_stream",
 	"duration_sec",
 	"first_token_sec",
+	"proxy_prepare_ms",
+	"dns_ms",
+	"connect_ms",
+	"tls_ms",
+	"upstream_ttfb_ms",
+	"proxy_stream_delay_ms",
+	"connection_reused",
+	"stream_last_event",
+	"stream_terminal_event",
+	"stream_error_kind",
+	"stream_compaction_requested",
+	"stream_compaction_observed",
+	"stream_bytes",
+	"upstream_protocol",
 	"input_cost",
 	"output_cost",
 	"reasoning_cost",
@@ -67,6 +87,10 @@ var requestLogListSelectFields = []string{
 	"provider_per_call_input_set",
 	"provider_per_call_output_set",
 	"error_read_at",
+	"data_source",
+	"source_record_id",
+	"session_id",
+	"dedup_core",
 	"created_at",
 }
 
@@ -151,7 +175,7 @@ func (ls *LogService) CostSince(start string, platform string) (float64, error) 
 		return 0, err
 	}
 
-	query := `SELECT COALESCE(SUM(total_cost), 0) FROM request_log WHERE created_at >= ?`
+	query := `SELECT COALESCE(SUM(total_cost), 0) FROM request_log WHERE created_at >= ? AND ` + requestLogSourceWhereClause(LogDataSourceModeProxy, "request_log")
 	args := []interface{}{startTime.UTC().Format(timeLayout)}
 	if platform != "" {
 		query += ` AND platform = ?`
@@ -203,10 +227,10 @@ func (ls *LogService) resolveFiveHourQuotaStatusAt(platform string, now time.Tim
 }
 
 func queryLatestRequestLogCreatedAt(db *sql.DB, platform string) (time.Time, error) {
-	query := `SELECT MAX(created_at) FROM request_log`
+	query := `SELECT MAX(created_at) FROM request_log WHERE ` + requestLogSourceWhereClause(LogDataSourceModeProxy, "request_log")
 	args := make([]interface{}, 0, 1)
 	if strings.TrimSpace(platform) != "" {
-		query += ` WHERE platform = ?`
+		query += ` AND platform = ?`
 		args = append(args, platform)
 	}
 
@@ -218,12 +242,12 @@ func queryLatestRequestLogCreatedAt(db *sql.DB, platform string) (time.Time, err
 }
 
 func queryLatestFiveHourQuotaWindowStart(db *sql.DB, platform string) (time.Time, error) {
-	initialWhere := ""
-	nextWhere := ""
+	initialWhere := ` WHERE ` + requestLogSourceWhereClause(LogDataSourceModeProxy, "request_log")
+	nextWhere := ` AND ` + requestLogSourceWhereClause(LogDataSourceModeProxy, "request_log")
 	args := make([]interface{}, 0, 2)
 	if strings.TrimSpace(platform) != "" {
-		initialWhere = ` WHERE platform = ?`
-		nextWhere = ` AND platform = ?`
+		initialWhere += ` AND platform = ?`
+		nextWhere += ` AND platform = ?`
 		args = append(args, platform, platform)
 	}
 
@@ -254,7 +278,7 @@ func queryLatestFiveHourQuotaWindowStart(db *sql.DB, platform string) (time.Time
 }
 
 func queryRequestLogCostBetween(db *sql.DB, platform string, start time.Time, end time.Time) (float64, error) {
-	query := `SELECT COALESCE(SUM(total_cost), 0) FROM request_log WHERE created_at >= ? AND created_at < ?`
+	query := `SELECT COALESCE(SUM(total_cost), 0) FROM request_log WHERE created_at >= ? AND created_at < ? AND ` + requestLogSourceWhereClause(LogDataSourceModeProxy, "request_log")
 	args := []interface{}{start.UTC().Format(timeLayout), end.UTC().Format(timeLayout)}
 	if strings.TrimSpace(platform) != "" {
 		query += ` AND platform = ?`
@@ -428,10 +452,27 @@ func normalizeRequestLogListOffset(offset int) int {
 	return offset
 }
 
-func buildRequestLogFilterOptions(platform string, startAt string, endAt string) ([]xdb.Option, error) {
-	options := make([]xdb.Option, 0, 3)
+func buildPricingModelFilterOption(pricingModel string) xdb.Option {
+	pricingModel = strings.TrimSpace(pricingModel)
+	return xdb.Where(
+		"COALESCE(NULLIF(TRIM(matched_pricing_model), ''), TRIM(model))",
+		"=",
+		pricingModel,
+	)
+}
+
+func buildRequestLogFilterOptions(platform string, pricingModel string, startAt string, endAt string) ([]xdb.Option, error) {
+	return buildRequestLogFilterOptionsV3(platform, pricingModel, startAt, endAt, LogDataSourceModeProxy)
+}
+
+func buildRequestLogFilterOptionsV3(platform string, pricingModel string, startAt string, endAt string, sourceMode LogDataSourceMode) ([]xdb.Option, error) {
+	options := make([]xdb.Option, 0, 4)
+	options = append(options, requestLogSourceFilterOption(sourceMode))
 	if platform != "" {
 		options = append(options, xdb.WhereEq("platform", platform))
+	}
+	if strings.TrimSpace(pricingModel) != "" {
+		options = append(options, buildPricingModelFilterOption(pricingModel))
 	}
 	if strings.TrimSpace(startAt) != "" {
 		parsed, err := parseTimeInput(startAt)
@@ -451,7 +492,7 @@ func buildRequestLogFilterOptions(platform string, startAt string, endAt string)
 }
 
 func buildFailedRequestLogFilterOptions(platform string, startAt string, endAt string) ([]xdb.Option, error) {
-	options, err := buildRequestLogFilterOptions(platform, startAt, endAt)
+	options, err := buildRequestLogFilterOptions(platform, "", startAt, endAt)
 	if err != nil {
 		return nil, err
 	}
@@ -471,8 +512,14 @@ func buildRequestLogList(records []xdb.Record, pricingSnapshot *modelpricing.Ser
 			Platform:                  record.GetString("platform"),
 			Model:                     record.GetString("model"),
 			RequestedModel:            record.GetString("requested_model"),
+			MappedModel:               record.GetString("mapped_model"),
+			ModelMappingPattern:       record.GetString("model_mapping_pattern"),
+			ModelMappingTarget:        record.GetString("model_mapping_target"),
+			ModelOverride:             record.GetString("model_override"),
+			ModelRouteCaptured:        record.GetBool("model_route_captured"),
 			ResponseModel:             record.GetString("response_model"),
 			ReasoningEffort:           record.GetString("reasoning_effort"),
+			ReasoningEffortSource:     record.GetString("reasoning_effort_source"),
 			UserAgent:                 record.GetString("user_agent"),
 			ProviderID:                record.GetString("provider_id"),
 			Provider:                  record.GetString("provider"),
@@ -489,6 +536,20 @@ func buildRequestLogList(records []xdb.Record, pricingSnapshot *modelpricing.Ser
 			IsStream:                  record.GetBool("is_stream"),
 			DurationSec:               record.GetFloat64("duration_sec"),
 			FirstTokenSec:             record.GetFloat64("first_token_sec"),
+			ProxyPrepareMs:            record.GetFloat64("proxy_prepare_ms"),
+			DNSMs:                     record.GetFloat64("dns_ms"),
+			ConnectMs:                 record.GetFloat64("connect_ms"),
+			TLSMs:                     record.GetFloat64("tls_ms"),
+			UpstreamTTFBMs:            record.GetFloat64("upstream_ttfb_ms"),
+			ProxyStreamDelayMs:        record.GetFloat64("proxy_stream_delay_ms"),
+			ConnectionReused:          record.GetBool("connection_reused"),
+			StreamLastEvent:           record.GetString("stream_last_event"),
+			StreamTerminalEvent:       record.GetString("stream_terminal_event"),
+			StreamErrorKind:           record.GetString("stream_error_kind"),
+			StreamCompactionRequested: record.GetBool("stream_compaction_requested"),
+			StreamCompactionObserved:  record.GetBool("stream_compaction_observed"),
+			StreamBytes:               record.GetInt64("stream_bytes"),
+			UpstreamProtocol:          record.GetString("upstream_protocol"),
 			InputCost:                 record.GetFloat64("input_cost"),
 			OutputCost:                record.GetFloat64("output_cost"),
 			ReasoningCost:             record.GetFloat64("reasoning_cost"),
@@ -500,6 +561,7 @@ func buildRequestLogList(records []xdb.Record, pricingSnapshot *modelpricing.Ser
 			GroupMultiplier:           record.GetFloat64("group_multiplier"),
 			HasPricing:                record.GetBool("has_pricing"),
 			MatchedPricingModel:       record.GetString("matched_pricing_model"),
+			EffectivePricingModel:     resolveStoredPricingModel(record.GetString("matched_pricing_model"), record.GetString("model")),
 			ProviderPricingAvailable:  record.GetBool("provider_pricing_available"),
 			ProviderQuotaType:         record.GetInt("provider_quota_type"),
 			ProviderInputUSDPerM:      record.GetFloat64("provider_input_usd_per_m"),
@@ -511,6 +573,10 @@ func buildRequestLogList(records []xdb.Record, pricingSnapshot *modelpricing.Ser
 			ProviderPerCallInputSet:   record.GetBool("provider_per_call_input_set"),
 			ProviderPerCallOutputSet:  record.GetBool("provider_per_call_output_set"),
 			ErrorReadAt:               record.GetString("error_read_at"),
+			DataSource:                record.GetString("data_source"),
+			SourceRecordID:            record.GetString("source_record_id"),
+			SessionID:                 record.GetString("session_id"),
+			DedupCore:                 record.GetString("dedup_core"),
 			ResponseBody:              record.GetString("response_body"),
 			ResponseBodyTruncated:     record.GetBool("response_body_truncated"),
 		}
@@ -531,17 +597,33 @@ func parseRequestLogLocalTime(value string) (time.Time, bool) {
 func (ls *LogService) loadRequestLogsForAggregation(
 	platform string,
 	provider string,
+	pricingModel string,
 	start time.Time,
 	end time.Time,
+) ([]ReqeustLog, error) {
+	return ls.loadRequestLogsForAggregationV3(platform, provider, pricingModel, start, end, LogDataSourceModeProxy)
+}
+
+func (ls *LogService) loadRequestLogsForAggregationV3(
+	platform string,
+	provider string,
+	pricingModel string,
+	start time.Time,
+	end time.Time,
+	sourceMode LogDataSourceMode,
 ) ([]ReqeustLog, error) {
 	model := xdb.New("request_log")
 	options := []xdb.Option{
 		xdb.Field(requestLogListSelectFields...),
 		xdb.WhereGte("created_at", start.UTC().Format(timeLayout)),
 		xdb.WhereLt("created_at", end.UTC().Format(timeLayout)),
+		requestLogSourceFilterOption(sourceMode),
 	}
 	if strings.TrimSpace(platform) != "" {
 		options = append(options, xdb.WhereEq("platform", strings.TrimSpace(platform)))
+	}
+	if strings.TrimSpace(pricingModel) != "" {
+		options = append(options, buildPricingModelFilterOption(pricingModel))
 	}
 	records, err := selectRecordsByProviderRef(model, options, provider)
 	if err != nil {
@@ -642,10 +724,31 @@ func calculateLogTotalTokens(logEntry ReqeustLog) int64 {
 	return int64(logEntry.InputTokens) + int64(logEntry.OutputTokens) + int64(logEntry.CacheReadTokens)
 }
 
-func buildProviderPerformanceCacheKey(platformKey string, providerRef string, startUTCKey string, endUTCKey string) string {
+func resolveStoredPricingModel(matchedPricingModel string, model string) string {
+	if pricingModel := strings.TrimSpace(matchedPricingModel); pricingModel != "" {
+		return pricingModel
+	}
+	return strings.TrimSpace(model)
+}
+
+func resolveLogPricingModel(logEntry ReqeustLog) string {
+	if pricingModel := strings.TrimSpace(logEntry.EffectivePricingModel); pricingModel != "" {
+		return pricingModel
+	}
+	if pricingModel := strings.TrimSpace(logEntry.MatchedPricingModel); pricingModel != "" {
+		return pricingModel
+	}
+	if model := strings.TrimSpace(logEntry.Model); model != "" {
+		return model
+	}
+	return "—"
+}
+
+func buildProviderPerformanceCacheKey(platformKey string, providerRef string, pricingModel string, startUTCKey string, endUTCKey string) string {
 	return strings.Join([]string{
 		platformKey,
 		strings.TrimSpace(providerRef),
+		strings.TrimSpace(pricingModel),
 		startUTCKey,
 		endUTCKey,
 	}, "|")
@@ -743,7 +846,7 @@ func (ls *LogService) ListRequestLogs(platform string, provider string, limit in
 func (ls *LogService) ListRequestLogsV2(platform string, provider string, limit int, startAt string, endAt string) ([]ReqeustLog, error) {
 	limit = normalizeRequestLogListLimit(limit)
 	model := xdb.New("request_log")
-	filterOptions, err := buildRequestLogFilterOptions(platform, startAt, endAt)
+	filterOptions, err := buildRequestLogFilterOptions(platform, "", startAt, endAt)
 	if err != nil {
 		return nil, err
 	}
@@ -761,7 +864,11 @@ func (ls *LogService) ListRequestLogsV2(platform string, provider string, limit 
 	return buildRequestLogList(records, pricingSnapshot), nil
 }
 
-func (ls *LogService) ListRequestLogsPageV2(platform string, provider string, limit int, offset int, startAt string, endAt string) (RequestLogPageResult, error) {
+func (ls *LogService) ListRequestLogsPageV2(platform string, provider string, pricingModel string, limit int, offset int, startAt string, endAt string) (RequestLogPageResult, error) {
+	return ls.ListRequestLogsPageV3(platform, provider, pricingModel, string(LogDataSourceModeProxy), limit, offset, startAt, endAt)
+}
+
+func (ls *LogService) ListRequestLogsPageV3(platform string, provider string, pricingModel string, sourceMode string, limit int, offset int, startAt string, endAt string) (RequestLogPageResult, error) {
 	result := RequestLogPageResult{
 		Items:  []ReqeustLog{},
 		Limit:  normalizeRequestLogListLimit(limit),
@@ -769,7 +876,7 @@ func (ls *LogService) ListRequestLogsPageV2(platform string, provider string, li
 	}
 
 	model := xdb.New("request_log")
-	filterOptions, err := buildRequestLogFilterOptions(platform, startAt, endAt)
+	filterOptions, err := buildRequestLogFilterOptionsV3(platform, pricingModel, startAt, endAt, normalizeLogDataSourceMode(sourceMode))
 	if err != nil {
 		return result, err
 	}
@@ -1059,6 +1166,10 @@ type logProviderRefCandidate struct {
 }
 
 func (ls *LogService) ListProviderRefs(platform string) ([]LogProviderRef, error) {
+	return ls.ListProviderRefsV2(platform, string(LogDataSourceModeProxy))
+}
+
+func (ls *LogService) ListProviderRefsV2(platform string, sourceMode string) ([]LogProviderRef, error) {
 	db, err := xdb.DB("default")
 	if err != nil {
 		return nil, err
@@ -1070,6 +1181,7 @@ func (ls *LogService) ListProviderRefs(platform string) ([]LogProviderRef, error
 		WHERE TRIM(COALESCE(provider, '')) <> ''
 	`
 	args := make([]interface{}, 0, 1)
+	query += " AND " + requestLogSourceWhereClause(normalizeLogDataSourceMode(sourceMode), "request_log")
 	if strings.TrimSpace(platform) != "" {
 		query += " AND platform = ?"
 		args = append(args, platform)
@@ -1370,10 +1482,14 @@ func (ls *LogService) heatmapStatsFromRequestLog(
 func (ls *LogService) StatsSince(platform string) (LogStats, error) {
 	seriesStart := startOfDay(time.Now())
 	seriesEnd := seriesStart.AddDate(0, 0, 1)
-	return ls.StatsRangeV2(platform, "", seriesStart.Format(timeLayout), seriesEnd.Format(timeLayout))
+	return ls.StatsRangeV2(platform, "", "", seriesStart.Format(timeLayout), seriesEnd.Format(timeLayout))
 }
 
-func (ls *LogService) StatsRangeV2(platform string, provider string, startAt string, endAt string) (LogStats, error) {
+func (ls *LogService) StatsRangeV2(platform string, provider string, pricingModel string, startAt string, endAt string) (LogStats, error) {
+	return ls.StatsRangeV3(platform, provider, pricingModel, string(LogDataSourceModeProxy), startAt, endAt)
+}
+
+func (ls *LogService) StatsRangeV3(platform string, provider string, pricingModel string, sourceMode string, startAt string, endAt string) (LogStats, error) {
 	stats := LogStats{
 		Series: make([]LogStatsSeries, 0),
 	}
@@ -1423,7 +1539,7 @@ func (ls *LogService) StatsRangeV2(platform string, provider string, startAt str
 		}
 	}
 
-	logs, err := ls.loadRequestLogsForAggregation(platform, provider, start, end)
+	logs, err := ls.loadRequestLogsForAggregationV3(platform, provider, pricingModel, start, end, normalizeLogDataSourceMode(sourceMode))
 	if err != nil {
 		return stats, err
 	}
@@ -1493,7 +1609,11 @@ func (ls *LogService) StatsRangeV2(platform string, provider string, startAt str
 	return stats, nil
 }
 
-func (ls *LogService) SummaryRangeV2(platform string, provider string, startAt string, endAt string) (LogSummary, error) {
+func (ls *LogService) SummaryRangeV2(platform string, provider string, pricingModel string, startAt string, endAt string) (LogSummary, error) {
+	return ls.SummaryRangeV3(platform, provider, pricingModel, string(LogDataSourceModeProxy), startAt, endAt)
+}
+
+func (ls *LogService) SummaryRangeV3(platform string, provider string, pricingModel string, sourceMode string, startAt string, endAt string) (LogSummary, error) {
 	const activityBucketCount = 12
 
 	summary := LogSummary{
@@ -1508,7 +1628,8 @@ func (ls *LogService) SummaryRangeV2(platform string, provider string, startAt s
 		return summary, nil
 	}
 
-	logs, err := ls.loadRequestLogsForAggregation(platform, provider, start, end)
+	normalizedSourceMode := normalizeLogDataSourceMode(sourceMode)
+	logs, err := ls.loadRequestLogsForAggregationV3(platform, provider, pricingModel, start, end, normalizedSourceMode)
 	if err != nil {
 		return summary, err
 	}
@@ -1563,7 +1684,7 @@ func (ls *LogService) SummaryRangeV2(platform string, provider string, startAt s
 	}
 
 	if compareStart, compareEnd, ok := buildSummaryComparisonRange(start, end, visibleEnd); ok && compareStart.Before(compareEnd) {
-		previousLogs, compareErr := ls.loadRequestLogsForAggregation(platform, provider, compareStart, compareEnd)
+		previousLogs, compareErr := ls.loadRequestLogsForAggregationV3(platform, provider, pricingModel, compareStart, compareEnd, normalizedSourceMode)
 		if compareErr != nil {
 			return summary, compareErr
 		}
@@ -1630,7 +1751,7 @@ func (ls *LogService) SummaryRangeV2(platform string, provider string, startAt s
 func (ls *LogService) ProviderDailyStats(platform string) ([]ProviderDailyStat, error) {
 	start := startOfDay(time.Now())
 	end := start.AddDate(0, 0, 1)
-	stats, err := ls.ProviderStatsRangeV2(platform, "", start.Format(timeLayout), end.Format(timeLayout))
+	stats, err := ls.ProviderStatsRangeV2(platform, "", "", start.Format(timeLayout), end.Format(timeLayout))
 	if err != nil {
 		return nil, err
 	}
@@ -1894,7 +2015,11 @@ func (ls *LogService) ProviderUnreadFailedStats(platform string) ([]ProviderUnre
 	return stats, nil
 }
 
-func (ls *LogService) ProviderStatsRangeV2(platform string, provider string, startAt string, endAt string) ([]ProviderDailyStat, error) {
+func (ls *LogService) ProviderStatsRangeV2(platform string, provider string, pricingModel string, startAt string, endAt string) ([]ProviderDailyStat, error) {
+	return ls.ProviderStatsRangeV3(platform, provider, pricingModel, string(LogDataSourceModeProxy), startAt, endAt)
+}
+
+func (ls *LogService) ProviderStatsRangeV3(platform string, provider string, pricingModel string, sourceMode string, startAt string, endAt string) ([]ProviderDailyStat, error) {
 	start, end, err := resolveAggregationRange(startAt, endAt)
 	if err != nil {
 		return nil, err
@@ -1908,12 +2033,14 @@ func (ls *LogService) ProviderStatsRangeV2(platform string, provider string, sta
 	startUTCKey := start.UTC().Format(timeLayout)
 	endUTCKey := end.UTC().Format(timeLayout)
 	platformKey := strings.TrimSpace(platform)
-	logs, err := ls.loadRequestLogsForAggregation(platform, provider, start, end)
+	normalizedSourceMode := normalizeLogDataSourceMode(sourceMode)
+	logs, err := ls.loadRequestLogsForAggregationV3(platform, provider, pricingModel, start, end, normalizedSourceMode)
 	if err != nil {
 		return nil, err
 	}
 
 	statMap := map[string]*ProviderDailyStat{}
+	durationSums := map[string]float64{}
 	for _, logEntry := range logs {
 		providerID := strings.TrimSpace(logEntry.ProviderID)
 		providerName := normalizedProviderDisplayName(logEntry.Provider)
@@ -1952,11 +2079,15 @@ func (ls *LogService) ProviderStatsRangeV2(platform string, provider string, sta
 		stat.CacheCreateTokens += int64(logEntry.CacheCreateTokens)
 		stat.CacheReadTokens += int64(logEntry.CacheReadTokens)
 		stat.CostTotal += logEntry.TotalCost
+		if logEntry.DurationSec > 0 {
+			durationSums[statKey] += logEntry.DurationSec
+			stat.DurationSampleCount++
+		}
 	}
 
 	if duration <= 48*time.Hour {
 		providerRef := strings.TrimSpace(provider)
-		cacheKey := buildProviderPerformanceCacheKey(platformKey, providerRef, startUTCKey, endUTCKey)
+		cacheKey := buildProviderPerformanceCacheKey(platformKey, providerRef, pricingModel+"|source:"+string(normalizedSourceMode), startUTCKey, endUTCKey)
 		now := time.Now()
 		performanceMap, cached := ls.getProviderPerformanceCache(cacheKey, now)
 		if !cached {
@@ -2010,6 +2141,7 @@ func (ls *LogService) ProviderStatsRangeV2(platform string, provider string, sta
 					`
 				args := make([]interface{}, 0, 4)
 				args = append(args, startUTCKey, endUTCKey)
+				query += " AND " + requestLogSourceWhereClause(normalizedSourceMode, "request_log")
 				if platformKey != "" {
 					query += " AND platform = ?"
 					args = append(args, platformKey)
@@ -2017,6 +2149,10 @@ func (ls *LogService) ProviderStatsRangeV2(platform string, provider string, sta
 				if providerColumn != "" {
 					query += " AND " + providerColumn + " = ?"
 					args = append(args, providerValue)
+				}
+				if pricingModelKey := strings.TrimSpace(pricingModel); pricingModelKey != "" {
+					query += " AND COALESCE(NULLIF(TRIM(matched_pricing_model), ''), TRIM(model)) = ?"
+					args = append(args, pricingModelKey)
 				}
 				query += " GROUP BY provider_stat_key"
 
@@ -2110,6 +2246,9 @@ func (ls *LogService) ProviderStatsRangeV2(platform string, provider string, sta
 		if stat.TotalRequests > 0 {
 			stat.SuccessRate = float64(stat.SuccessfulRequests) / float64(stat.TotalRequests)
 		}
+		if stat.DurationSampleCount > 0 {
+			stat.AvgDurationSec = durationSums[providerStatMapKey(stat.ProviderID, stat.Provider)] / float64(stat.DurationSampleCount)
+		}
 		stats = append(stats, *stat)
 	}
 
@@ -2123,7 +2262,11 @@ func (ls *LogService) ProviderStatsRangeV2(platform string, provider string, sta
 	return stats, nil
 }
 
-func (ls *LogService) ModelStatsRangeV2(platform string, provider string, startAt string, endAt string) ([]ModelUsageStat, error) {
+func (ls *LogService) ModelStatsRangeV2(platform string, provider string, pricingModel string, startAt string, endAt string) ([]ModelUsageStat, error) {
+	return ls.ModelStatsRangeV3(platform, provider, pricingModel, string(LogDataSourceModeProxy), startAt, endAt)
+}
+
+func (ls *LogService) ModelStatsRangeV3(platform string, provider string, pricingModel string, sourceMode string, startAt string, endAt string) ([]ModelUsageStat, error) {
 	start, end, err := resolveAggregationRange(startAt, endAt)
 	if err != nil {
 		return nil, err
@@ -2133,17 +2276,14 @@ func (ls *LogService) ModelStatsRangeV2(platform string, provider string, startA
 		return []ModelUsageStat{}, nil
 	}
 
-	logs, err := ls.loadRequestLogsForAggregation(platform, provider, start, end)
+	logs, err := ls.loadRequestLogsForAggregationV3(platform, provider, pricingModel, start, end, normalizeLogDataSourceMode(sourceMode))
 	if err != nil {
 		return nil, err
 	}
 
 	grouped := make(map[string]*ModelUsageStat, 16)
 	for _, logEntry := range logs {
-		modelName := strings.TrimSpace(logEntry.Model)
-		if modelName == "" {
-			modelName = "—"
-		}
+		modelName := resolveLogPricingModel(logEntry)
 		stat := grouped[modelName]
 		if stat == nil {
 			stat = &ModelUsageStat{Model: modelName}
@@ -2376,6 +2516,8 @@ type ProviderDailyStat struct {
 	CacheCreateTokens    int64   `json:"cache_create_tokens"`
 	CacheReadTokens      int64   `json:"cache_read_tokens"`
 	CostTotal            float64 `json:"cost_total"`
+	AvgDurationSec       float64 `json:"avg_duration_sec"`
+	DurationSampleCount  int64   `json:"duration_sample_count"`
 	AvgFirstTokenSec     float64 `json:"avg_first_token_sec"`
 	AvgTokensPerSec      float64 `json:"avg_tokens_per_sec"`
 	TTFTSampleCount      int64   `json:"ttft_sample_count"`

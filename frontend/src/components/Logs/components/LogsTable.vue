@@ -5,6 +5,7 @@
         <tr>
           <th class="col-time">{{ t('components.logs.table.time') }}</th>
           <th class="col-platform">{{ t('components.logs.table.platform') }}</th>
+          <th class="col-source">{{ t('components.logs.table.source') }}</th>
           <th class="col-provider">{{ t('components.logs.table.provider') }}</th>
           <th class="col-model">{{ t('components.logs.table.model') }}</th>
           <th class="col-verify">{{ t('components.logs.table.verify') }}</th>
@@ -20,6 +21,7 @@
         <tr v-for="item in items" :key="item.id">
           <td>{{ formatters.formatTime(item.created_at) }}</td>
           <td>{{ item.platform || '—' }}</td>
+          <td><span class="source-tag">{{ sourceLabel(item) }}</span></td>
           <td>{{ item.provider || '—' }}</td>
           <td class="model-cell">
             <span
@@ -35,7 +37,7 @@
               @blur="handlers.hideLogInfoTooltip"
               @keydown.esc="handlers.hideLogInfoTooltipImmediately"
             >
-              <span class="model-name__text">{{ item.model || '—' }}</span>
+              <span class="model-name__text">{{ resolvePricingModel(item) }}</span>
               <template v-for="reasoningEffort in [formatters.formatReasoningEffort(item)]" :key="`${item.id}-reasoning-effort`">
                 <span
                   v-if="reasoningEffort"
@@ -44,6 +46,9 @@
                   {{ reasoningEffort }}
                 </span>
               </template>
+            </span>
+            <span v-if="resolveModelTrail(item)" class="model-route-trail" :title="resolveModelTrail(item)">
+              {{ resolveModelTrail(item) }}
             </span>
           </td>
           <td class="verify-cell">
@@ -63,7 +68,26 @@
               {{ formatters.formatModelVerifyStatus(item) }}
             </span>
           </td>
-          <td :class="['code', formatters.httpCodeClass(item.http_code)]">{{ item.http_code }}</td>
+          <td :class="['code', { 'is-session': isSessionLog(item) }, formatters.httpCodeClass(item.http_code)]">
+            <template v-if="isSessionLog(item)">—</template>
+            <span
+              v-else-if="formatters.hasStreamDiagnosticData(item)"
+              class="http-diagnostic-trigger"
+              tabindex="0"
+              aria-haspopup="true"
+              :aria-label="formatters.formatStreamDiagnosticAriaLabel(item)"
+              :aria-describedby="logInfoTooltipVisible ? 'logs-table-info-tooltip' : undefined"
+              @mouseenter="handlers.scheduleShowStreamInfoTooltip(item, $event)"
+              @mousemove="handlers.moveLogInfoTooltip($event)"
+              @mouseleave="handlers.hideLogInfoTooltip"
+              @focus="handlers.showStreamInfoTooltip(item, $event)"
+              @blur="handlers.hideLogInfoTooltip"
+              @keydown.esc="handlers.hideLogInfoTooltipImmediately"
+            >
+              {{ item.http_code }}
+            </span>
+            <template v-else>{{ item.http_code }}</template>
+          </td>
           <td><span :class="['stream-tag', item.is_stream ? 'on' : 'off']">{{ formatters.formatStream(item.is_stream) }}</span></td>
           <td><span :class="['duration-tag', formatters.durationColor(item.duration_sec)]">{{ formatters.formatDuration(item.duration_sec) }}</span></td>
           <td class="performance-cell">
@@ -77,6 +101,7 @@
                 class="performance-trigger"
                 :title="t('components.logs.payloadDetail.openHint')"
                 :aria-label="formatters.formatPayloadDetailAriaLabel(item)"
+                :disabled="isSessionLog(item)"
                 @click="handlers.openPayloadDetailModal(item)"
               >
                 <span class="performance-badge performance-badge--tps">速</span>
@@ -135,7 +160,7 @@
           </td>
         </tr>
         <tr v-if="!items.length && !loading">
-          <td colspan="11" class="empty">{{ t('components.logs.empty') }}</td>
+          <td colspan="12" class="empty">{{ t('components.logs.empty') }}</td>
         </tr>
       </tbody>
     </table>
@@ -146,6 +171,7 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 import type { RequestLog } from '../../../services/logs'
+import { isSessionRequestLog } from '../utils'
 
 type TooltipPointerEvent = MouseEvent | FocusEvent
 
@@ -155,6 +181,8 @@ type LogsTableFormatters = {
   formatReasoningEffort: (item: RequestLog) => string
   formatReasoningEffortTone: (value?: string) => string
   formatVerifyInfoAriaLabel: (item: RequestLog) => string
+  hasStreamDiagnosticData: (item: RequestLog) => boolean
+  formatStreamDiagnosticAriaLabel: (item: RequestLog) => string
   resolveModelVerifyStatus: (item: RequestLog) => string
   formatModelVerifyStatus: (item: RequestLog) => string
   httpCodeClass: (code: number) => string
@@ -180,6 +208,8 @@ type LogsTableHandlers = {
   hideLogInfoTooltipImmediately: () => void
   scheduleShowVerifyInfoTooltip: (item: RequestLog, event: MouseEvent) => void
   showVerifyInfoTooltip: (item: RequestLog, event: TooltipPointerEvent) => void
+  scheduleShowStreamInfoTooltip: (item: RequestLog, event: MouseEvent) => void
+  showStreamInfoTooltip: (item: RequestLog, event: TooltipPointerEvent) => void
   openPayloadDetailModal: (item: RequestLog) => void | Promise<void>
   scheduleShowCostTooltip: (item: RequestLog, event: MouseEvent) => void
   moveCostTooltip: (event: MouseEvent) => void
@@ -198,9 +228,85 @@ defineProps<{
 }>()
 
 const { t } = useI18n()
+
+const resolvePricingModel = (item: RequestLog) =>
+  item.effective_pricing_model?.trim() || item.matched_pricing_model?.trim() || item.model?.trim() || '—'
+
+const resolveModelTrail = (item: RequestLog) => {
+  const pricingModel = resolvePricingModel(item)
+  const route = [item.requested_model, item.mapped_model, item.response_model, item.model]
+    .map((value) => value?.trim() || '')
+    .filter((value, index, values) => value && value !== pricingModel && values.indexOf(value) === index)
+  return route.join(' → ')
+}
+
+const isSessionLog = isSessionRequestLog
+
+const sourceLabel = (item: RequestLog) => {
+  if (item.data_source === 'session_log') return t('components.logs.source.claudeSession')
+  if (item.data_source === 'codex_session') return t('components.logs.source.codexSession')
+  if (item.data_source === 'gemini_session') return t('components.logs.source.geminiSession')
+  return t('components.logs.source.proxy')
+}
 </script>
 
 <style scoped>
+.source-tag {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  border: 1px solid color-mix(in srgb, var(--mac-border) 82%, transparent);
+  border-radius: 6px;
+  padding: 1px 7px;
+  background: color-mix(in srgb, var(--mac-surface-strong) 78%, transparent);
+  color: var(--mac-text-secondary);
+  font-size: 0.72rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.performance-trigger:disabled {
+  cursor: default;
+  opacity: 0.58;
+}
+
+.model-route-trail {
+  display: block;
+  max-width: 220px;
+  margin-top: 3px;
+  overflow: hidden;
+  color: var(--mac-text-secondary);
+  font-size: 0.7rem;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.http-diagnostic-trigger {
+  display: inline-flex;
+  cursor: help;
+  border-radius: 6px;
+  padding: 1px 4px;
+  margin: -1px -4px;
+}
+
+.http-diagnostic-trigger:hover {
+  background: rgba(59, 130, 246, 0.12);
+}
+
+.http-diagnostic-trigger:focus-visible {
+  outline: 2px solid rgba(59, 130, 246, 0.52);
+  outline-offset: 1px;
+}
+
+:global(html.dark) .http-diagnostic-trigger:hover {
+  background: rgba(59, 130, 246, 0.24);
+}
+
+:global(html.dark) .http-diagnostic-trigger:focus-visible {
+  outline-color: rgba(96, 165, 250, 0.7);
+}
+
 .reasoning-effort {
   margin-left: 0.35rem;
   flex: 0 0 auto;

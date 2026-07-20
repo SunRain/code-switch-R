@@ -2,14 +2,22 @@ import { Call } from '@wailsio/runtime'
 
 export type LogPlatform = 'claude' | 'codex' | 'gemini'
 export type RequestLogPlatform = LogPlatform | `custom:${string}`
+export type LogDataSourceMode = 'proxy' | 'session' | 'all'
+export type ReasoningEffortSource = 'request' | 'request_body_override' | 'model_mapping' | ''
 
 export type RequestLog = {
   id: number
   platform: LogPlatform | ''
   model: string
   requested_model?: string
+  mapped_model?: string
+  model_mapping_pattern?: string
+  model_mapping_target?: string
+  model_override?: string
+  model_route_captured?: boolean
   response_model?: string
-  reasoning_effort?: string
+	reasoning_effort?: string
+	reasoning_effort_source?: ReasoningEffortSource
   user_agent?: string
   provider_id?: string
   provider: string
@@ -24,6 +32,20 @@ export type RequestLog = {
   is_stream?: boolean | number
   duration_sec?: number
   first_token_sec?: number
+  proxy_prepare_ms?: number
+  dns_ms?: number
+  connect_ms?: number
+  tls_ms?: number
+  upstream_ttfb_ms?: number
+  proxy_stream_delay_ms?: number
+  connection_reused?: boolean
+  stream_last_event?: string
+  stream_terminal_event?: string
+  stream_error_kind?: string
+  stream_compaction_requested?: boolean | number
+  stream_compaction_observed?: boolean | number
+  stream_bytes?: number
+  upstream_protocol?: string
   created_at: string
   error_read_at?: string
   total_cost?: number
@@ -37,6 +59,7 @@ export type RequestLog = {
   group_multiplier?: number
   has_pricing?: boolean
   matched_pricing_model?: string
+  effective_pricing_model?: string
   price_source?: string
   provider_pricing_available?: boolean
   provider_quota_type?: number
@@ -50,16 +73,21 @@ export type RequestLog = {
   provider_per_call_output_set?: boolean
   response_body?: string
   response_body_truncated?: boolean
+  data_source?: 'proxy' | 'session_log' | 'codex_session' | 'gemini_session' | string
+  source_record_id?: string
+  session_id?: string
 }
 
 type RequestLogQuery = {
   platform?: RequestLogPlatform | ''
   provider?: string
+  model?: string
   limit?: number
   offset?: number
   startAt?: string
   endAt?: string
   unreadOnly?: boolean
+  sourceMode?: LogDataSourceMode
 }
 
 export const fetchRequestLogs = async (query: RequestLogQuery = {}): Promise<RequestLog[]> => {
@@ -81,11 +109,13 @@ export type RequestLogPageResult = {
 export const fetchRequestLogsPage = async (query: RequestLogQuery = {}): Promise<RequestLogPageResult> => {
   const platform = query.platform ?? ''
   const provider = query.provider ?? ''
+  const model = query.model ?? ''
   const limit = query.limit ?? 100
   const offset = query.offset ?? 0
   const startAt = query.startAt ?? ''
   const endAt = query.endAt ?? ''
-  return Call.ByName('codeswitch/services.LogService.ListRequestLogsPageV2', platform, provider, limit, offset, startAt, endAt)
+  const sourceMode = query.sourceMode ?? 'proxy'
+  return Call.ByName('codeswitch/services.LogService.ListRequestLogsPageV3', platform, provider, model, sourceMode, limit, offset, startAt, endAt)
 }
 
 export const fetchFailedRequestLogsPage = async (query: RequestLogQuery = {}): Promise<RequestLogPageResult> => {
@@ -119,8 +149,11 @@ export type LogProviderRef = {
   provider: string
 }
 
-export const fetchLogProviderRefs = async (platform: LogPlatform | '' = ''): Promise<LogProviderRef[]> => {
-  return Call.ByName('codeswitch/services.LogService.ListProviderRefs', platform)
+export const fetchLogProviderRefs = async (
+  platform: LogPlatform | '' = '',
+  sourceMode: LogDataSourceMode = 'proxy',
+): Promise<LogProviderRef[]> => {
+  return Call.ByName('codeswitch/services.LogService.ListProviderRefsV2', platform, sourceMode)
 }
 
 export const fetchLogProviders = async (platform: LogPlatform | '' = ''): Promise<string[]> => {
@@ -182,24 +215,30 @@ export const fetchLogStats = async (platform: LogPlatform | '' = ''): Promise<Lo
 type LogStatsQuery = {
   platform?: LogPlatform | ''
   provider?: string
+  model?: string
   startAt?: string
   endAt?: string
+  sourceMode?: LogDataSourceMode
 }
 
 export const fetchLogStatsV2 = async (query: LogStatsQuery = {}): Promise<LogStats> => {
   const platform = query.platform ?? ''
   const provider = query.provider ?? ''
+  const model = query.model ?? ''
   const startAt = query.startAt ?? ''
   const endAt = query.endAt ?? ''
-  return Call.ByName('codeswitch/services.LogService.StatsRangeV2', platform, provider, startAt, endAt)
+  const sourceMode = query.sourceMode ?? 'proxy'
+  return Call.ByName('codeswitch/services.LogService.StatsRangeV3', platform, provider, model, sourceMode, startAt, endAt)
 }
 
 export const fetchLogSummaryV2 = async (query: LogStatsQuery = {}): Promise<LogSummary> => {
   const platform = query.platform ?? ''
   const provider = query.provider ?? ''
+  const model = query.model ?? ''
   const startAt = query.startAt ?? ''
   const endAt = query.endAt ?? ''
-  return Call.ByName('codeswitch/services.LogService.SummaryRangeV2', platform, provider, startAt, endAt)
+  const sourceMode = query.sourceMode ?? 'proxy'
+  return Call.ByName('codeswitch/services.LogService.SummaryRangeV3', platform, provider, model, sourceMode, startAt, endAt)
 }
 
 export const fetchCostSince = async (start: string, platform: LogPlatform | '' = ''): Promise<number> => {
@@ -295,8 +334,34 @@ export const fetchProviderLogStorageStats = async (): Promise<ProviderLogStorage
   return Call.ByName('codeswitch/services.LogService.ListProviderLogStorageStats')
 }
 
-export const clearRequestLogs = async (): Promise<void> => {
-  await Call.ByName('codeswitch/services.LogService.ClearRequestLogs')
+export const clearRequestLogs = async (reimportSessions = false): Promise<void> => {
+  await Call.ByName('codeswitch/services.LogService.ClearRequestLogsV2', reimportSessions)
+}
+
+export type SessionSyncSourceResult = {
+  scope: string
+  platform: LogPlatform
+  imported: number
+  skipped: number
+  files_scanned: number
+  error?: string
+}
+
+export type SessionSyncResult = {
+  imported: number
+  skipped: number
+  files_scanned: number
+  matches_created: number
+  sources: SessionSyncSourceResult[]
+  errors: string[]
+}
+
+export const syncLocalSessionUsage = async (): Promise<SessionSyncResult> => {
+  return Call.ByName('codeswitch/services.LogService.SyncLocalSessionUsage')
+}
+
+export const syncWSLSessionUsage = async (): Promise<SessionSyncResult> => {
+  return Call.ByName('codeswitch/services.LogService.SyncWSLSessionUsage')
 }
 
 export type DeleteRequestLogsByDateResult = {
@@ -387,6 +452,8 @@ export type ProviderDailyStat = {
   cache_create_tokens: number
   cache_read_tokens: number
   cost_total: number
+  avg_duration_sec?: number
+  duration_sample_count?: number
   avg_first_token_sec?: number
   avg_tokens_per_sec?: number
   ttft_sample_count?: number
@@ -402,8 +469,10 @@ export const fetchProviderDailyStats = async (
 type ProviderStatsQuery = {
   platform?: LogPlatform | ''
   provider?: string
+  model?: string
   startAt?: string
   endAt?: string
+  sourceMode?: LogDataSourceMode
 }
 
 export const fetchProviderStatsV2 = async (
@@ -411,9 +480,11 @@ export const fetchProviderStatsV2 = async (
 ): Promise<ProviderDailyStat[]> => {
   const platform = query.platform ?? ''
   const provider = query.provider ?? ''
+  const model = query.model ?? ''
   const startAt = query.startAt ?? ''
   const endAt = query.endAt ?? ''
-  return Call.ByName('codeswitch/services.LogService.ProviderStatsRangeV2', platform, provider, startAt, endAt)
+  const sourceMode = query.sourceMode ?? 'proxy'
+  return Call.ByName('codeswitch/services.LogService.ProviderStatsRangeV3', platform, provider, model, sourceMode, startAt, endAt)
 }
 
 export type ModelUsageStat = {
@@ -429,8 +500,10 @@ export type ModelUsageStat = {
 type ModelStatsQuery = {
   platform?: LogPlatform | ''
   provider?: string
+  model?: string
   startAt?: string
   endAt?: string
+  sourceMode?: LogDataSourceMode
 }
 
 export const fetchModelStatsV2 = async (
@@ -438,9 +511,11 @@ export const fetchModelStatsV2 = async (
 ): Promise<ModelUsageStat[]> => {
   const platform = query.platform ?? ''
   const provider = query.provider ?? ''
+  const model = query.model ?? ''
   const startAt = query.startAt ?? ''
   const endAt = query.endAt ?? ''
-  return Call.ByName('codeswitch/services.LogService.ModelStatsRangeV2', platform, provider, startAt, endAt)
+  const sourceMode = query.sourceMode ?? 'proxy'
+  return Call.ByName('codeswitch/services.LogService.ModelStatsRangeV3', platform, provider, model, sourceMode, startAt, endAt)
 }
 
 export type HeatmapStat = {
@@ -466,11 +541,14 @@ export const fetchRequestLogDailyHeatmapStats = async (days: number): Promise<He
   return Call.ByName('codeswitch/services.LogService.RequestLogDailyHeatmapStats', range)
 }
 
-export const fetchRequestLogDailyHeatmapStatsByYear = async (year: number): Promise<HeatmapStat[]> => {
+export const fetchRequestLogDailyHeatmapStatsByYear = async (
+  year: number,
+  sourceMode: LogDataSourceMode = 'proxy',
+): Promise<HeatmapStat[]> => {
   const normalized = Number.isFinite(year) && year > 0 ? Math.floor(year) : new Date().getFullYear()
-  return Call.ByName('codeswitch/services.LogService.RequestLogDailyHeatmapStatsByYear', normalized)
+  return Call.ByName('codeswitch/services.LogService.RequestLogDailyHeatmapStatsByYearV2', normalized, sourceMode)
 }
 
-export const fetchRequestLogHeatmapYears = async (): Promise<number[]> => {
-  return Call.ByName('codeswitch/services.LogService.ListRequestLogHeatmapYears')
+export const fetchRequestLogHeatmapYears = async (sourceMode: LogDataSourceMode = 'proxy'): Promise<number[]> => {
+  return Call.ByName('codeswitch/services.LogService.ListRequestLogHeatmapYearsV2', sourceMode)
 }

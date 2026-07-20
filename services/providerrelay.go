@@ -1,8 +1,10 @@
 package services
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -11,6 +13,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"runtime"
@@ -67,6 +70,7 @@ type ProviderRelayService struct {
 	nextProviderConcurrencyRequest int64
 	unsupportedOptionalParamsMu    sync.RWMutex
 	unsupportedOptionalParams      map[string]unsupportedOptionalParamsMemory
+	upstreamTransport              *http.Transport
 }
 
 // errClientAbort 表示客户端中断连接，不应计入 provider 失败次数
@@ -77,6 +81,145 @@ var errIncompleteStream = errors.New("stream ended before completion")
 
 type responseStartedError struct {
 	cause error
+}
+
+type relayPerformanceTrace struct {
+	mu                sync.Mutex
+	requestStartedAt  time.Time
+	getConnAt         time.Time
+	firstResponseByte time.Time
+	dnsStartedAt      time.Time
+	connectStartedAt  time.Time
+	tlsStartedAt      time.Time
+	dnsDuration       time.Duration
+	connectDuration   time.Duration
+	tlsDuration       time.Duration
+	connectionReused  bool
+}
+
+func newRelayPerformanceTrace(requestStartedAt time.Time) *relayPerformanceTrace {
+	return &relayPerformanceTrace{requestStartedAt: requestStartedAt}
+}
+
+func (trace *relayPerformanceTrace) clientTrace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GetConn: func(string) {
+			trace.mu.Lock()
+			trace.getConnAt = time.Now()
+			trace.mu.Unlock()
+		},
+		DNSStart: func(httptrace.DNSStartInfo) {
+			trace.mu.Lock()
+			trace.dnsStartedAt = time.Now()
+			trace.mu.Unlock()
+		},
+		DNSDone: func(httptrace.DNSDoneInfo) {
+			trace.mu.Lock()
+			if !trace.dnsStartedAt.IsZero() {
+				trace.dnsDuration += time.Since(trace.dnsStartedAt)
+				trace.dnsStartedAt = time.Time{}
+			}
+			trace.mu.Unlock()
+		},
+		ConnectStart: func(_, _ string) {
+			trace.mu.Lock()
+			if trace.connectStartedAt.IsZero() {
+				trace.connectStartedAt = time.Now()
+			}
+			trace.mu.Unlock()
+		},
+		ConnectDone: func(_, _ string, _ error) {
+			trace.mu.Lock()
+			if !trace.connectStartedAt.IsZero() {
+				trace.connectDuration += time.Since(trace.connectStartedAt)
+				trace.connectStartedAt = time.Time{}
+			}
+			trace.mu.Unlock()
+		},
+		TLSHandshakeStart: func() {
+			trace.mu.Lock()
+			trace.tlsStartedAt = time.Now()
+			trace.mu.Unlock()
+		},
+		TLSHandshakeDone: func(tls.ConnectionState, error) {
+			trace.mu.Lock()
+			if !trace.tlsStartedAt.IsZero() {
+				trace.tlsDuration += time.Since(trace.tlsStartedAt)
+				trace.tlsStartedAt = time.Time{}
+			}
+			trace.mu.Unlock()
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			trace.mu.Lock()
+			trace.connectionReused = info.Reused
+			trace.mu.Unlock()
+		},
+		GotFirstResponseByte: func() {
+			trace.mu.Lock()
+			trace.firstResponseByte = time.Now()
+			trace.mu.Unlock()
+		},
+	}
+}
+
+func durationMilliseconds(value time.Duration) float64 {
+	if value <= 0 {
+		return 0
+	}
+	return float64(value) / float64(time.Millisecond)
+}
+
+func (trace *relayPerformanceTrace) apply(reqLog *ReqeustLog, firstDownstreamWrite time.Time) {
+	if trace == nil || reqLog == nil {
+		return
+	}
+	trace.mu.Lock()
+	defer trace.mu.Unlock()
+	if !trace.requestStartedAt.IsZero() && !trace.getConnAt.IsZero() {
+		reqLog.ProxyPrepareMs += durationMilliseconds(trace.getConnAt.Sub(trace.requestStartedAt))
+	}
+	if !trace.getConnAt.IsZero() && !trace.firstResponseByte.IsZero() {
+		reqLog.UpstreamTTFBMs += durationMilliseconds(trace.firstResponseByte.Sub(trace.getConnAt))
+	}
+	if !trace.firstResponseByte.IsZero() && !firstDownstreamWrite.IsZero() {
+		reqLog.ProxyStreamDelayMs += durationMilliseconds(firstDownstreamWrite.Sub(trace.firstResponseByte))
+	}
+	reqLog.DNSMs += durationMilliseconds(trace.dnsDuration)
+	reqLog.ConnectMs += durationMilliseconds(trace.connectDuration)
+	reqLog.TLSMs += durationMilliseconds(trace.tlsDuration)
+	reqLog.ConnectionReused = trace.connectionReused
+}
+
+type relayTimedResponseWriter struct {
+	gin.ResponseWriter
+	mu         sync.Mutex
+	firstWrite time.Time
+}
+
+func (writer *relayTimedResponseWriter) Write(data []byte) (int, error) {
+	writeStartedAt := time.Now()
+	n, err := writer.ResponseWriter.Write(data)
+	if n > 0 {
+		writer.mu.Lock()
+		if writer.firstWrite.IsZero() {
+			writer.firstWrite = writeStartedAt
+		}
+		writer.mu.Unlock()
+	}
+	return n, err
+}
+
+func (writer *relayTimedResponseWriter) firstWriteAt() time.Time {
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	return writer.firstWrite
+}
+
+func relayRequestContext(c *gin.Context) context.Context {
+	if c != nil && c.Request != nil {
+		return c.Request.Context()
+	}
+	return context.Background()
 }
 
 func (e *responseStartedError) Error() string {
@@ -108,6 +251,7 @@ var (
 	responseModelRegex                     = regexp.MustCompile(`"model"\s*:\s*"([^"]+)"`)
 	responseModelVersionRegex              = regexp.MustCompile(`"modelVersion"\s*:\s*"([^"]+)"`)
 	claudeMetadataLegacyUserIDRegex        = regexp.MustCompile(`^user_([a-fA-F0-9]{64})_account_([a-fA-F0-9-]*)_session_([a-fA-F0-9-]{36})$`)
+	claudeSubagentSystemPattern            = regexp.MustCompile(`(?i)\byou are (?:an?|the) [^.\n]{0,80}\bagent\b`)
 	requestLogSensitiveJSONValuePattern    = regexp.MustCompile(`(?i)("(?:api[_-]?key|x-api-key|x-goog-api-key|authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token|password|secret)"\s*:\s*)"[^"]*"`)
 	requestLogAuthorizationBearerPattern   = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*bearer\s+)[^\s",]+`)
 	requestLogSensitiveQueryValuePattern   = regexp.MustCompile(`(?i)((?:api[_-]?key|x-api-key|x-goog-api-key|auth[_-]?token|access[_-]?token)=)[^&\s]+`)
@@ -210,24 +354,45 @@ type ProviderConcurrencyStatus struct {
 }
 
 type ProviderConcurrencyRequestDetail struct {
-	ID           string `json:"id"`
-	Platform     string `json:"platform"`
-	ProviderID   string `json:"providerId"`
-	ProviderName string `json:"providerName"`
-	UserAgent    string `json:"userAgent,omitempty"`
-	Model        string `json:"model,omitempty"`
-	Endpoint     string `json:"endpoint,omitempty"`
-	IsStream     bool   `json:"isStream"`
-	StartedAt    int64  `json:"startedAt"`
-	DurationMs   int64  `json:"durationMs"`
+	ID                  string                                `json:"id"`
+	Platform            string                                `json:"platform"`
+	ProviderID          string                                `json:"providerId"`
+	ProviderName        string                                `json:"providerName"`
+	UserAgent           string                                `json:"userAgent,omitempty"`
+	RequestedModel      string                                `json:"requestedModel,omitempty"`
+	Model               string                                `json:"model,omitempty"`
+	MappedModel         string                                `json:"mappedModel,omitempty"`
+	ModelMappingPattern string                                `json:"modelMappingPattern,omitempty"`
+	ModelMappingTarget  string                                `json:"modelMappingTarget,omitempty"`
+	ModelOverride       string                                `json:"modelOverride,omitempty"`
+	ModelRouteCaptured  bool                                  `json:"modelRouteCaptured"`
+	Parameters          []ProviderConcurrencyRequestParameter `json:"parameters"`
+	Endpoint            string                                `json:"endpoint,omitempty"`
+	IsStream            bool                                  `json:"isStream"`
+	StartedAt           int64                                 `json:"startedAt"`
+	DurationMs          int64                                 `json:"durationMs"`
+}
+
+type ProviderConcurrencyRequestParameter struct {
+	Key            string `json:"key"`
+	RequestedValue string `json:"requestedValue"`
+	ActualValue    string `json:"actualValue"`
+	Source         string `json:"source"`
 }
 
 type providerConcurrencyRequestMeta struct {
-	ProviderName string
-	UserAgent    string
-	Model        string
-	Endpoint     string
-	IsStream     bool
+	ProviderName        string
+	UserAgent           string
+	RequestedModel      string
+	Model               string
+	MappedModel         string
+	ModelMappingPattern string
+	ModelMappingTarget  string
+	ModelOverride       string
+	ModelRouteCaptured  bool
+	Parameters          []ProviderConcurrencyRequestParameter
+	Endpoint            string
+	IsStream            bool
 }
 
 type providerSessionLoad struct {
@@ -371,6 +536,12 @@ func NewProviderRelayService(providerService *ProviderService, geminiService *Ge
 	// 【修复】数据库初始化已移至 main.go 的 InitDatabase()
 	// 此处不再调用 xdb.Inits()、ensureRequestLogTable()、ensureBlacklistTables()
 
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 256
+	transport.MaxIdleConnsPerHost = 64
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.ForceAttemptHTTP2 = true
+
 	return &ProviderRelayService{
 		providerService:     providerService,
 		geminiService:       geminiService,
@@ -391,6 +562,7 @@ func NewProviderRelayService(providerService *ProviderService, geminiService *Ge
 		providerConcurrency:         make(map[string]int),
 		providerConcurrencyRequests: make(map[string]map[string]ProviderConcurrencyRequestDetail),
 		unsupportedOptionalParams:   make(map[string]unsupportedOptionalParamsMemory),
+		upstreamTransport:           transport,
 	}
 }
 
@@ -854,9 +1026,13 @@ func (prs *ProviderRelayService) isProviderConcurrencyLimitEnabled(platform stri
 	return settings.ProviderConcurrencyLimits[strings.TrimSpace(platform)]
 }
 
-func (prs *ProviderRelayService) acquireProviderConcurrencySlot(platform string, providerID string, limit int, enforceLimit bool, meta providerConcurrencyRequestMeta) (func(), bool) {
+func cloneProviderConcurrencyRequestParameters(parameters []ProviderConcurrencyRequestParameter) []ProviderConcurrencyRequestParameter {
+	return append([]ProviderConcurrencyRequestParameter(nil), parameters...)
+}
+
+func (prs *ProviderRelayService) acquireProviderConcurrencySlot(platform string, providerID string, limit int, enforceLimit bool, meta providerConcurrencyRequestMeta) (func([]ProviderConcurrencyRequestParameter), func(), bool) {
 	if prs == nil || strings.TrimSpace(providerID) == "" {
-		return func() {}, true
+		return func([]ProviderConcurrencyRequestParameter) {}, func() {}, true
 	}
 	limit = normalizeProviderConcurrencyLimit(limit)
 	key := providerConcurrencyStateKey(platform, providerID)
@@ -869,7 +1045,7 @@ func (prs *ProviderRelayService) acquireProviderConcurrencySlot(platform string,
 	}
 	if enforceLimit && limit > 0 && prs.providerConcurrency[key] >= limit {
 		prs.providerConcurrencyMu.Unlock()
-		return nil, false
+		return nil, nil, false
 	}
 	prs.providerConcurrency[key]++
 	prs.nextProviderConcurrencyRequest++
@@ -879,18 +1055,37 @@ func (prs *ProviderRelayService) acquireProviderConcurrencySlot(platform string,
 		prs.providerConcurrencyRequests[key] = map[string]ProviderConcurrencyRequestDetail{}
 	}
 	prs.providerConcurrencyRequests[key][requestID] = ProviderConcurrencyRequestDetail{
-		ID:           requestID,
-		Platform:     strings.TrimSpace(platform),
-		ProviderID:   strings.TrimSpace(providerID),
-		ProviderName: strings.TrimSpace(meta.ProviderName),
-		UserAgent:    strings.TrimSpace(meta.UserAgent),
-		Model:        strings.TrimSpace(meta.Model),
-		Endpoint:     strings.TrimSpace(meta.Endpoint),
-		IsStream:     meta.IsStream,
-		StartedAt:    startedAt.UnixMilli(),
-		DurationMs:   0,
+		ID:                  requestID,
+		Platform:            strings.TrimSpace(platform),
+		ProviderID:          strings.TrimSpace(providerID),
+		ProviderName:        strings.TrimSpace(meta.ProviderName),
+		UserAgent:           strings.TrimSpace(meta.UserAgent),
+		RequestedModel:      strings.TrimSpace(meta.RequestedModel),
+		Model:               strings.TrimSpace(meta.Model),
+		MappedModel:         strings.TrimSpace(meta.MappedModel),
+		ModelMappingPattern: strings.TrimSpace(meta.ModelMappingPattern),
+		ModelMappingTarget:  strings.TrimSpace(meta.ModelMappingTarget),
+		ModelOverride:       strings.TrimSpace(meta.ModelOverride),
+		ModelRouteCaptured:  meta.ModelRouteCaptured,
+		Parameters:          cloneProviderConcurrencyRequestParameters(meta.Parameters),
+		Endpoint:            strings.TrimSpace(meta.Endpoint),
+		IsStream:            meta.IsStream,
+		StartedAt:           startedAt.UnixMilli(),
+		DurationMs:          0,
 	}
 	prs.providerConcurrencyMu.Unlock()
+
+	updateParameters := func(parameters []ProviderConcurrencyRequestParameter) {
+		prs.providerConcurrencyMu.Lock()
+		defer prs.providerConcurrencyMu.Unlock()
+		requests := prs.providerConcurrencyRequests[key]
+		request, ok := requests[requestID]
+		if !ok {
+			return
+		}
+		request.Parameters = cloneProviderConcurrencyRequestParameters(parameters)
+		requests[requestID] = request
+	}
 
 	var once sync.Once
 	release := func() {
@@ -910,7 +1105,7 @@ func (prs *ProviderRelayService) acquireProviderConcurrencySlot(platform string,
 			prs.providerConcurrency[key]--
 		})
 	}
-	return release, true
+	return updateParameters, release, true
 }
 
 func (prs *ProviderRelayService) providerConcurrencyCount(platform string, providerID string) int {
@@ -937,6 +1132,7 @@ func (prs *ProviderRelayService) providerConcurrencySnapshot(platform string, pr
 	}
 	result := make([]ProviderConcurrencyRequestDetail, 0, len(source))
 	for _, request := range source {
+		request.Parameters = cloneProviderConcurrencyRequestParameters(request.Parameters)
 		if request.StartedAt > 0 {
 			request.DurationMs = now - request.StartedAt
 			if request.DurationMs < 0 {
@@ -2030,7 +2226,7 @@ func (prs *ProviderRelayService) validateConfig() []string {
 			}
 
 			// 检查是否只配置了映射但没有白名单
-			if len(p.ModelMapping) > 0 && len(p.SupportedModels) == 0 {
+			if p.activeModelMappingCount() > 0 && len(p.SupportedModels) == 0 {
 				warnings = append(warnings, fmt.Sprintf(
 					"[%s/%s] 配置了 modelMapping 但未配置 supportedModels，映射目标将不做校验，请确认目标模型在供应商处可用",
 					kind, p.Name))
@@ -2046,6 +2242,9 @@ func (prs *ProviderRelayService) validateConfig() []string {
 }
 
 func (prs *ProviderRelayService) Stop() error {
+	if prs.upstreamTransport != nil {
+		prs.upstreamTransport.CloseIdleConnections()
+	}
 	if prs.server == nil {
 		return nil
 	}
@@ -2160,30 +2359,23 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 				continue
 			}
 
-			plan, err := prs.buildProviderRequestPlan(provider, bodyBytes, endpoint, requestedModel)
-			if err != nil {
-				fmt.Printf("[WARN] Provider %s 请求体预处理失败，已自动跳过: %v\n", provider.Name, err)
-				skippedCount++
-				continue
-			}
-
+			effectiveModel := resolveProviderModelWithoutBodyCopy(provider, requestedModel)
 			modelSupported := true
 			if kind == "claude" && claudeModelRoutingEnabled {
-				modelSupported = provider.isClaudeRoutedModelSupported(requestedModel, plan.EffectiveModel)
+				modelSupported = provider.isClaudeRoutedModelSupported(requestedModel, effectiveModel)
 			} else if kind != "claude" {
-				modelSupported = provider.IsResolvedModelSupported(requestedModel, plan.EffectiveModel)
+				modelSupported = provider.IsResolvedModelSupported(requestedModel, effectiveModel)
 			}
 			if !modelSupported {
 				fmt.Printf("[INFO] Provider %s 不支持最终模型 %s（原始请求模型: %s），已跳过\n",
 					provider.Name,
-					displayModelForLog(plan.EffectiveModel),
+					displayModelForLog(effectiveModel),
 					displayModelForLog(requestedModel),
 				)
 				skippedCount++
 				continue
 			}
 
-			requestPlans[providerRefFromProvider(provider)] = plan
 			active = append(active, provider)
 		}
 
@@ -2770,12 +2962,27 @@ func (prs *ProviderRelayService) forwardRequest(
 	model string,
 	requestedModel string,
 ) (bool, error) {
-	return prs.forwardRequestWithPlan(c, kind, provider, endpoint, query, clientHeaders, bodyBytes, isStream, model, requestedModel, providerRequestPlan{
-		OriginalBodyBytes: bodyBytes,
-		BodyBytes:         bodyBytes,
-		EffectiveModel:    model,
-		EffectiveEndpoint: endpoint,
-	}, prs.isProviderConcurrencyLimitEnabled(kind))
+	mappingDetail := provider.resolveModelMappingDetail(requestedModel)
+	modelOverride, _ := resolveProviderModelOverride(provider)
+	reasoning := buildProviderRequestReasoningMetadata(bodyBytes, requestedModel, false, "")
+	inputProtocol := providerRequestProtocolForInput(endpoint)
+	actualProtocol := providerRequestProtocolForOutput(endpoint, resolveClaudeAPIFormat(provider))
+	plan := providerRequestPlan{
+		OriginalBodyBytes:      bodyBytes,
+		BodyBytes:              bodyBytes,
+		EffectiveModel:         model,
+		MappedModel:            mappedModelForRoute(mappingDetail),
+		ModelMappingPattern:    mappingDetail.Pattern,
+		ModelMappingTarget:     mappingDetail.TargetPattern,
+		ModelMappingSupports1M: mappingDetail.Supports1M,
+		ModelOverride:          modelOverride,
+		ModelRouteCaptured:     true,
+		Reasoning:              reasoning,
+		Parameters:             buildProviderRequestParameters(bodyBytes, bodyBytes, requestedModel, reasoning, false, inputProtocol, actualProtocol),
+		ParameterProtocol:      actualProtocol,
+		EffectiveEndpoint:      endpoint,
+	}
+	return prs.forwardRequestWithPlan(c, kind, provider, endpoint, query, clientHeaders, bodyBytes, isStream, model, requestedModel, plan, prs.isProviderConcurrencyLimitEnabled(kind))
 }
 
 func (prs *ProviderRelayService) forwardRequestWithPlan(
@@ -2792,6 +2999,7 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 	plan providerRequestPlan,
 	providerConcurrencyLimitEnabled bool,
 ) (bool, error) {
+	start := time.Now()
 	if kind == "claude" &&
 		resolveClaudeAPIFormat(provider) == claudeAPIFormatOpenAIResponse &&
 		strings.TrimSpace(plan.ContinuationSessionKey) != "" &&
@@ -2806,6 +3014,9 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 	}
 
 	headers := cloneMap(clientHeaders)
+	if kind == "claude" {
+		removeClaudeClientAuthHeaders(headers, provider.ConnectivityAuthType)
+	}
 	if isCodexOAuthProvider(provider) {
 		var err error
 		endpoint, err = prs.prepareCodexOAuthForwarding(provider, headers, endpoint)
@@ -2816,12 +3027,19 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 	}
 	targetURL := joinURL(provider.APIURL, endpoint)
 	requestUserAgent := getHeaderValueCaseInsensitive(headers, "User-Agent")
-	releaseProviderSlot, acquiredProviderSlot := prs.acquireProviderConcurrencySlot(kind, providerRefFromProvider(provider), providerConcurrencyLimit(provider), providerConcurrencyLimitEnabled, providerConcurrencyRequestMeta{
-		ProviderName: provider.Name,
-		UserAgent:    requestUserAgent,
-		Model:        model,
-		Endpoint:     endpoint,
-		IsStream:     isStream,
+	updateProviderSlotParameters, releaseProviderSlot, acquiredProviderSlot := prs.acquireProviderConcurrencySlot(kind, providerRefFromProvider(provider), providerConcurrencyLimit(provider), providerConcurrencyLimitEnabled, providerConcurrencyRequestMeta{
+		ProviderName:        provider.Name,
+		UserAgent:           requestUserAgent,
+		RequestedModel:      requestedModel,
+		Model:               model,
+		MappedModel:         plan.MappedModel,
+		ModelMappingPattern: plan.ModelMappingPattern,
+		ModelMappingTarget:  plan.ModelMappingTarget,
+		ModelOverride:       plan.ModelOverride,
+		ModelRouteCaptured:  plan.ModelRouteCaptured,
+		Parameters:          plan.Parameters,
+		Endpoint:            endpoint,
+		IsStream:            isStream,
 	})
 	if !acquiredProviderSlot {
 		return false, errProviderConcurrencyLimit
@@ -2855,29 +3073,36 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 	if kind == "claude" && resolveClaudeAPIFormat(provider) == claudeAPIFormatOpenAIResponse {
 		setHeaderIfAbsentCaseInsensitive(headers, "openai-beta", "responses=experimental")
 	}
+	applyModelMappingOneMHeader(headers, kind, resolveClaudeAPIFormat(provider), plan.ModelMappingSupports1M)
 
-	start := time.Now()
 	capturePayloadEnabled, sanitizePayloadEnabled := prs.resolveRequestLogPayloadCaptureAndSanitization()
 	requestLog := &ReqeustLog{
-		Platform:         kind,
-		ProviderID:       providerRefFromProvider(provider),
-		Provider:         provider.Name,
-		Model:            model,
-		RequestedModel:   strings.TrimSpace(requestedModel),
-		ReasoningEffort:  extractRequestLogReasoningEffort(bodyBytes, requestedModel),
-		UserAgent:        requestUserAgent,
-		IsStream:         isStream,
-		CapturePayload:   capturePayloadEnabled,
-		SanitizePayload:  sanitizePayloadEnabled,
-		RequestStartedAt: start,
-		ProviderAPIURL:   provider.APIURL,
-		ProviderAPIKey:   provider.APIKey,
-		ProviderAuthType: provider.ConnectivityAuthType,
+		Platform:                  kind,
+		ProviderID:                providerRefFromProvider(provider),
+		Provider:                  provider.Name,
+		Model:                     model,
+		RequestedModel:            strings.TrimSpace(requestedModel),
+		MappedModel:               strings.TrimSpace(plan.MappedModel),
+		ModelMappingPattern:       strings.TrimSpace(plan.ModelMappingPattern),
+		ModelMappingTarget:        strings.TrimSpace(plan.ModelMappingTarget),
+		ModelOverride:             strings.TrimSpace(plan.ModelOverride),
+		ModelRouteCaptured:        plan.ModelRouteCaptured,
+		ReasoningEffort:           plan.Reasoning.Effort,
+		ReasoningEffortSource:     plan.Reasoning.Source,
+		UserAgent:                 requestUserAgent,
+		IsStream:                  isStream,
+		CapturePayload:            capturePayloadEnabled,
+		SanitizePayload:           sanitizePayloadEnabled,
+		RequestStartedAt:          start,
+		ProviderAPIURL:            provider.APIURL,
+		ProviderAPIKey:            provider.APIKey,
+		ProviderAuthType:          provider.ConnectivityAuthType,
+		StreamCompactionRequested: kind == "codex" && isResponsesCompactionRequest(bodyBytes),
 	}
 	requestLog.streamCompletionRequired = kind == "claude" &&
 		isStream &&
 		resolveClaudeAPIFormat(provider) == claudeAPIFormatOpenAIResponse
-	captureRequestLogRequestBody(requestLog, bodyBytes)
+	requestLog.requestBodyBytes = bodyBytes
 	pricingSnapshot := (*modelpricing.Service)(nil)
 	if prs != nil && prs.modelPricing != nil {
 		pricingSnapshot = prs.modelPricing.Service()
@@ -2923,21 +3148,30 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 
 		err := GlobalDBQueueLogs.ExecBatchCtx(ctx, `
 				INSERT INTO request_log (
-					platform, model, requested_model, response_model, provider_id, provider, http_code,
+					platform, model, requested_model, mapped_model, model_mapping_pattern, model_mapping_target, model_override, model_route_captured,
+					response_model, provider_id, provider, http_code,
 					reasoning_effort, user_agent,
 					input_tokens, output_tokens, cache_create_tokens, ephemeral_5m_tokens, ephemeral_1h_tokens, cache_read_tokens,
 					reasoning_tokens, is_stream, duration_sec, first_token_sec, total_cost, group_multiplier, price_source,
+					proxy_prepare_ms, dns_ms, connect_ms, tls_ms, upstream_ttfb_ms, proxy_stream_delay_ms, connection_reused,
+					stream_last_event, stream_terminal_event, stream_error_kind, stream_compaction_requested, stream_compaction_observed, stream_bytes, upstream_protocol,
 					input_cost, output_cost, reasoning_cost, cache_create_cost, cache_read_cost,
 					ephemeral_5m_cost, ephemeral_1h_cost, has_pricing, matched_pricing_model,
 					provider_pricing_available, provider_quota_type, provider_input_usd_per_m, provider_output_usd_per_m,
 					provider_per_call_unified, provider_per_call_input, provider_per_call_output,
 					provider_per_call_unified_set, provider_per_call_input_set, provider_per_call_output_set,
-					request_body, response_body, request_body_truncated, response_body_truncated, payload_bytes, payload_captured
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					request_body, response_body, request_body_truncated, response_body_truncated, payload_bytes, payload_captured,
+					reasoning_effort_source, data_source, dedup_core
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`,
 			requestLog.Platform,
 			requestLog.Model,
 			requestLog.RequestedModel,
+			requestLog.MappedModel,
+			requestLog.ModelMappingPattern,
+			requestLog.ModelMappingTarget,
+			requestLog.ModelOverride,
+			boolToInt(requestLog.ModelRouteCaptured),
 			requestLog.ResponseModel,
 			requestLog.ProviderID,
 			requestLog.Provider,
@@ -2957,6 +3191,20 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 			requestLog.TotalCost,
 			requestLog.GroupMultiplier,
 			requestLog.PriceSource,
+			requestLog.ProxyPrepareMs,
+			requestLog.DNSMs,
+			requestLog.ConnectMs,
+			requestLog.TLSMs,
+			requestLog.UpstreamTTFBMs,
+			requestLog.ProxyStreamDelayMs,
+			boolToInt(requestLog.ConnectionReused),
+			requestLog.StreamLastEvent,
+			requestLog.StreamTerminalEvent,
+			requestLog.StreamErrorKind,
+			boolToInt(requestLog.StreamCompactionRequested),
+			boolToInt(requestLog.StreamCompactionObserved),
+			requestLog.StreamBytes,
+			requestLog.UpstreamProtocol,
 			requestLog.InputCost,
 			requestLog.OutputCost,
 			requestLog.ReasoningCost,
@@ -2982,6 +3230,9 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 			boolToInt(requestLog.ResponseBodyTruncated),
 			requestLog.PayloadBytes,
 			boolToInt(requestLog.PayloadCaptured),
+			requestLog.ReasoningEffortSource,
+			requestLogDataSourceProxy,
+			buildRequestLogDedupCore(requestLog.Platform, requestLog.InputTokens, requestLog.OutputTokens, requestLog.CacheReadTokens),
 		)
 
 		if err != nil {
@@ -2990,16 +3241,36 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 	}()
 
 	doForward := func(currentBody []byte, currentPlan providerRequestPlan) (bool, error, claudeCompatibilityRetry) {
+		performanceTrace := newRelayPerformanceTrace(time.Now())
+		timedWriter := &relayTimedResponseWriter{ResponseWriter: c.Writer}
+		requestContext := relayRequestContext(c)
+		defer func() {
+			performanceTrace.apply(requestLog, timedWriter.firstWriteAt())
+		}()
+
+		client := &http.Client{
+			Transport: prs.upstreamTransport,
+			Timeout:   32 * time.Hour,
+		}
 		req := xrequest.New().
 			SetHeaders(headers).
 			SetQueryParams(query).
 			SetRetry(1, 500*time.Millisecond).
-			SetTimeout(32 * time.Hour) // 32小时超时，适配超大型项目分析
+			SetClient(client).
+			WithContext(requestContext).
+			AddReqHook(func(req *http.Request) error {
+				tracedContext := httptrace.WithClientTrace(req.Context(), performanceTrace.clientTrace())
+				*req = *req.WithContext(tracedContext)
+				return nil
+			})
 
 		reqBody := bytes.NewReader(currentBody)
 		req = req.SetBody(reqBody)
 
 		resp, err := req.Post(targetURL)
+		if err != nil && requestContext.Err() != nil {
+			return false, fmt.Errorf("%w: %v", errClientAbort, requestContext.Err()), claudeCompatibilityRetry{}
+		}
 
 		// 无论成功失败，先尝试记录 HttpCode
 		if resp != nil {
@@ -3028,13 +3299,16 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 		if resp == nil {
 			return false, fmt.Errorf("empty response"), claudeCompatibilityRetry{}
 		}
+		if resp.RawResponse != nil {
+			requestLog.UpstreamProtocol = strings.TrimSpace(resp.RawResponse.Proto)
+		}
 
 		// 状态码为 0 且无错误：当作成功处理
 		if status == 0 {
 			fmt.Printf("[WARN] Provider %s 返回状态码 0，但无错误，当作成功处理\n", provider.Name)
 			toolCollector := prs.newSessionAffinityToolResponseCollector(kind, provider, currentPlan, requestUserAgent)
 			hooks := buildClaudeProviderResponseHooks(prs, c, kind, provider, currentPlan, isStream, requestLog, toolCollector)
-			writtenBytes, copyErr := resp.ToHttpResponseWriter(c.Writer, hooks...)
+			writtenBytes, copyErr := forwardRelayResponse(resp.RawResponse, timedWriter, isStream, hooks...)
 			ok, forwardErr := finalizeForwardSuccess(c, kind, requestLog, writtenBytes, copyErr)
 			if ok && forwardErr == nil {
 				toolCollector.commit()
@@ -3052,7 +3326,7 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 			}
 			toolCollector := prs.newSessionAffinityToolResponseCollector(kind, provider, currentPlan, requestUserAgent)
 			hooks := buildClaudeProviderResponseHooks(prs, c, kind, provider, currentPlan, isStream, requestLog, toolCollector)
-			writtenBytes, copyErr := resp.ToHttpResponseWriter(c.Writer, hooks...)
+			writtenBytes, copyErr := forwardRelayResponse(resp.RawResponse, timedWriter, isStream, hooks...)
 			ok, forwardErr := finalizeForwardSuccess(c, kind, requestLog, writtenBytes, copyErr)
 			if ok && forwardErr == nil {
 				toolCollector.commit()
@@ -3120,32 +3394,179 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 	if !compatibilityRetry.needed() || responseHasStarted(c) {
 		return ok, err
 	}
-	retryPlan := plan
-	retryReasons := make([]string, 0, 3)
-	if compatibilityRetry.WithoutContinuation {
-		retryPlan.BodyBytes = plan.ContinuationRetryBodyBytes
-		retryPlan.PreviousResponseID = ""
-		retryPlan.ContinuationRetryBodyBytes = nil
-		retryReasons = append(retryReasons, "previous_response_id 失效")
-	}
-	if compatibilityRetry.WithoutPromptCacheKey {
-		retryPlan.BodyBytes = removeJSONFieldBytes(retryPlan.BodyBytes, "prompt_cache_key")
-		retryPlan.ContinuationRetryBodyBytes = removeJSONFieldBytes(plan.ContinuationRetryBodyBytes, "prompt_cache_key")
-		retryPlan.PromptCacheKey = ""
-		retryReasons = append(retryReasons, "prompt_cache_key 不兼容")
-	}
-	if len(compatibilityRetry.UnsupportedFields) > 0 {
-		retryPlan.BodyBytes = removeJSONFieldsBytes(retryPlan.BodyBytes, compatibilityRetry.UnsupportedFields)
-		retryPlan.ContinuationRetryBodyBytes = removeJSONFieldsBytes(retryPlan.ContinuationRetryBodyBytes, compatibilityRetry.UnsupportedFields)
-		retryReasons = append(retryReasons, "可选参数不兼容: "+strings.Join(compatibilityRetry.UnsupportedFields, ","))
-	}
-	captureRequestLogRequestBody(requestLog, retryPlan.BodyBytes)
+	retryPlan, retryReasons := buildClaudeCompatibilityRetryPlan(plan, compatibilityRetry, requestedModel)
+	updateProviderSlotParameters(retryPlan.Parameters)
+	requestLog.requestBodyBytes = retryPlan.BodyBytes
+	requestLog.ReasoningEffort = retryPlan.Reasoning.Effort
+	requestLog.ReasoningEffortSource = retryPlan.Reasoning.Source
 	requestLog.ResponseBody = ""
 	requestLog.ResponseBodyTruncated = false
 	requestLog.responseBodyBuffer = nil
 	fmt.Printf("[INFO] Claude API %s，Provider %s 已回退请求重试一次\n", strings.Join(retryReasons, "；"), provider.Name)
 	ok, err, _ = doForward(retryPlan.BodyBytes, retryPlan)
 	return ok, err
+}
+
+func buildClaudeCompatibilityRetryPlan(plan providerRequestPlan, retry claudeCompatibilityRetry, requestedModel string) (providerRequestPlan, []string) {
+	retryPlan := plan
+	retryReasons := make([]string, 0, 3)
+	if retry.WithoutContinuation {
+		retryPlan.BodyBytes = plan.ContinuationRetryBodyBytes
+		retryPlan.PreviousResponseID = ""
+		retryPlan.ContinuationRetryBodyBytes = nil
+		retryReasons = append(retryReasons, "previous_response_id 失效")
+	}
+	if retry.WithoutPromptCacheKey {
+		retryPlan.BodyBytes = removeJSONFieldBytes(retryPlan.BodyBytes, "prompt_cache_key")
+		retryPlan.ContinuationRetryBodyBytes = removeJSONFieldBytes(retryPlan.ContinuationRetryBodyBytes, "prompt_cache_key")
+		retryPlan.PromptCacheKey = ""
+		retryReasons = append(retryReasons, "prompt_cache_key 不兼容")
+	}
+	if len(retry.UnsupportedFields) > 0 {
+		retryPlan.BodyBytes = removeJSONFieldsBytes(retryPlan.BodyBytes, retry.UnsupportedFields)
+		retryPlan.ContinuationRetryBodyBytes = removeJSONFieldsBytes(retryPlan.ContinuationRetryBodyBytes, retry.UnsupportedFields)
+		retryReasons = append(retryReasons, "可选参数不兼容: "+strings.Join(retry.UnsupportedFields, ","))
+	}
+	retryPlan.Reasoning = refreshProviderRequestReasoningMetadata(retryPlan.BodyBytes, requestedModel, plan.Reasoning)
+	retryPlan.Parameters = refreshProviderRequestParameters(plan.Parameters, retryPlan.BodyBytes, retryPlan.Reasoning, plan.ParameterProtocol)
+	return retryPlan, retryReasons
+}
+
+func forwardRelayResponse(response *http.Response, writer http.ResponseWriter, isStream bool, hooks ...xrequest.ResponseHook) (int64, error) {
+	if response == nil {
+		return 0, fmt.Errorf("raw response is nil")
+	}
+	if response.Body != nil {
+		defer response.Body.Close()
+	}
+
+	writeHeaders := func() {
+		for key, values := range response.Header {
+			writer.Header()[key] = append([]string(nil), values...)
+		}
+		writer.WriteHeader(response.StatusCode)
+	}
+	contentType := response.Header.Get("Content-Type")
+	streamResponse := response.Body != nil && (strings.Contains(contentType, "text/event-stream") || isStream)
+	if isStream && response.StatusCode < http.StatusBadRequest && response.Body == nil {
+		return 0, fmt.Errorf("%w: empty upstream stream", errIncompleteStream)
+	}
+	if streamResponse && response.StatusCode < http.StatusBadRequest {
+		reader := bufio.NewReader(response.Body)
+		firstLine, readErr := reader.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return 0, fmt.Errorf("error reading first response line: %w", readErr)
+		}
+		if readErr == io.EOF && len(firstLine) == 0 {
+			return 0, fmt.Errorf("%w: empty upstream stream", errIncompleteStream)
+		}
+		if readErr == io.EOF && !bytes.Contains(firstLine, []byte("\n")) {
+			response.Header.Set("Content-Type", "application/json")
+			response.Header.Del("Content-Length")
+			writeHeaders()
+			return writeRelayResponseChunk(writer, firstLine, hooks)
+		}
+
+		response.Header.Del("Content-Length")
+		writeHeaders()
+		totalBytes, err := writeRelayStreamLine(writer, firstLine, hooks)
+		if err != nil {
+			return totalBytes, err
+		}
+		for {
+			line, err := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				written, writeErr := writeRelayStreamLine(writer, line, hooks)
+				totalBytes += written
+				if writeErr != nil {
+					return totalBytes, writeErr
+				}
+			}
+			if err == io.EOF {
+				return totalBytes, nil
+			}
+			if err != nil {
+				return totalBytes, fmt.Errorf("error streaming response: %w", err)
+			}
+		}
+	}
+
+	if len(hooks) == 0 {
+		writeHeaders()
+		if response.Body == nil {
+			return 0, nil
+		}
+		written, err := io.Copy(writer, response.Body)
+		if err != nil {
+			return written, fmt.Errorf("error copying response: %w", err)
+		}
+		return written, nil
+	}
+
+	body := []byte(nil)
+	if response.Body != nil {
+		var err error
+		body, err = io.ReadAll(response.Body)
+		if err != nil {
+			return 0, fmt.Errorf("error reading response: %w", err)
+		}
+	}
+	response.Header.Del("Content-Length")
+	writeHeaders()
+	return writeRelayResponseChunk(writer, body, hooks)
+}
+
+func writeRelayStreamLine(writer http.ResponseWriter, line []byte, hooks []xrequest.ResponseHook) (int64, error) {
+	if len(bytes.TrimRight(line, "\n")) == 0 {
+		written, err := writer.Write(line)
+		if err != nil {
+			return int64(written), fmt.Errorf("error writing response: %w", err)
+		}
+		flushRelayResponse(writer)
+		return int64(written), nil
+	}
+
+	hasNewline := bytes.HasSuffix(line, []byte("\n"))
+	processed := bytes.TrimRight(line, "\n")
+	flush := true
+	for _, hook := range hooks {
+		flush, processed = hook(processed)
+	}
+	if !flush {
+		return 0, nil
+	}
+	if hasNewline {
+		processed = append(processed, '\n')
+	}
+	written, err := writer.Write(processed)
+	if err != nil {
+		return int64(written), fmt.Errorf("error writing response: %w", err)
+	}
+	flushRelayResponse(writer)
+	return int64(written), nil
+}
+
+func writeRelayResponseChunk(writer http.ResponseWriter, body []byte, hooks []xrequest.ResponseHook) (int64, error) {
+	processed := body
+	flush := true
+	for _, hook := range hooks {
+		flush, processed = hook(processed)
+	}
+	if !flush || len(processed) == 0 {
+		return 0, nil
+	}
+	written, err := writer.Write(processed)
+	if err != nil {
+		return int64(written), fmt.Errorf("error writing response: %w", err)
+	}
+	flushRelayResponse(writer)
+	return int64(written), nil
+}
+
+func flushRelayResponse(writer http.ResponseWriter) {
+	if flusher, ok := writer.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }
 
 func cloneHeaders(header http.Header) map[string]string {
@@ -3190,6 +3611,42 @@ func setHeaderIfAbsentCaseInsensitive(headers map[string]string, key string, val
 	headers[key] = value
 }
 
+func appendHeaderTokenCaseInsensitive(headers map[string]string, key string, token string) {
+	if headers == nil {
+		return
+	}
+	headerKey := strings.TrimSpace(key)
+	headerToken := strings.TrimSpace(token)
+	if headerKey == "" || headerToken == "" {
+		return
+	}
+	existingValue := ""
+	for existingKey, value := range headers {
+		if strings.EqualFold(existingKey, headerKey) {
+			headerKey = existingKey
+			existingValue = value
+			break
+		}
+	}
+	for _, existingToken := range strings.Split(existingValue, ",") {
+		if strings.EqualFold(strings.TrimSpace(existingToken), headerToken) {
+			return
+		}
+	}
+	if strings.TrimSpace(existingValue) == "" {
+		headers[headerKey] = headerToken
+		return
+	}
+	headers[headerKey] = strings.TrimSpace(existingValue) + "," + headerToken
+}
+
+func applyModelMappingOneMHeader(headers map[string]string, kind string, apiFormat string, enabled bool) {
+	if !enabled || !strings.EqualFold(strings.TrimSpace(kind), "claude") || normalizeClaudeAPIFormat(apiFormat) != claudeAPIFormatAnthropic {
+		return
+	}
+	appendHeaderTokenCaseInsensitive(headers, "anthropic-beta", claudeOneMContextBeta)
+}
+
 func deleteHeaderCaseInsensitive(headers map[string]string, key string) {
 	if headers == nil {
 		return
@@ -3198,6 +3655,17 @@ func deleteHeaderCaseInsensitive(headers map[string]string, key string) {
 		if strings.EqualFold(existingKey, key) {
 			delete(headers, existingKey)
 		}
+	}
+}
+
+func removeClaudeClientAuthHeaders(headers map[string]string, authType string) {
+	deleteHeaderCaseInsensitive(headers, "Authorization")
+	deleteHeaderCaseInsensitive(headers, "x-api-key")
+	deleteHeaderCaseInsensitive(headers, "x-goog-api-key")
+
+	normalizedAuthType := strings.ToLower(strings.TrimSpace(authType))
+	if normalizedAuthType != "" && normalizedAuthType != "bearer" && normalizedAuthType != "x-api-key" && normalizedAuthType != "custom" {
+		deleteHeaderCaseInsensitive(headers, strings.TrimSpace(authType))
 	}
 }
 
@@ -3505,16 +3973,21 @@ func newClaudeResponsesNonStreamTerminalErrorResponse(upstreamBody []byte, rawRe
 }
 
 func finalizeForwardSuccess(c *gin.Context, kind string, requestLog *ReqeustLog, writtenBytes int64, copyErr error) (bool, error) {
+	if requestLog.IsStream {
+		requestLog.StreamBytes = writtenBytes
+	}
 	if copyErr != nil {
 		if isClientWriteAbortError(copyErr) {
 			requestLog.HttpCode = 499
 			clientErr := fmt.Errorf("%w: %v", errClientAbort, copyErr)
+			requestLog.StreamErrorKind = classifyStreamErrorKind(clientErr)
 			if responseHasStarted(c) || writtenBytes > 0 {
 				return false, markResponseStarted(clientErr)
 			}
 			return false, clientErr
 		}
 		requestLog.HttpCode = http.StatusBadGateway
+		requestLog.StreamErrorKind = classifyStreamErrorKind(copyErr)
 		streamErr := fmt.Errorf("%w: %v", errIncompleteStream, copyErr)
 		if responseHasStarted(c) || writtenBytes > 0 {
 			return false, markResponseStarted(streamErr)
@@ -3523,11 +3996,13 @@ func finalizeForwardSuccess(c *gin.Context, kind string, requestLog *ReqeustLog,
 	}
 	if err := validateStreamCompletion(kind, requestLog); err != nil {
 		requestLog.HttpCode = http.StatusBadGateway
+		requestLog.StreamErrorKind = classifyStreamErrorKind(err)
 		if responseHasStarted(c) || writtenBytes > 0 {
 			return false, markResponseStarted(err)
 		}
 		return false, err
 	}
+	requestLog.StreamErrorKind = ""
 	// 2xx 只是“上游接受请求”，流式请求还要确认复制过程未中断且收到了协议级完成事件。
 	return true, nil
 }
@@ -3603,9 +4078,9 @@ func normalizeRequestLogReasoningEffortValue(raw string, allowUnknown bool) stri
 	}
 	compactValue := strings.NewReplacer("-", "", "_", "", " ", "").Replace(value)
 	switch compactValue {
-	case "none", "minimal":
+	case "none":
 		return ""
-	case "low", "medium", "high", "xhigh", "max":
+	case "minimal", "low", "medium", "high", "xhigh", "max":
 		return compactValue
 	case "extrahigh":
 		return "xhigh"
@@ -3869,7 +4344,12 @@ func prepareRequestLogPayloadForPersistence(reqLog *ReqeustLog) {
 		reqLog.PayloadBytes = 0
 		reqLog.PayloadCaptured = false
 		reqLog.responseBodyBuffer = nil
+		reqLog.requestBodyBytes = nil
 		return
+	}
+	if len(reqLog.requestBodyBytes) > 0 {
+		captureRequestLogRequestBody(reqLog, reqLog.requestBodyBytes)
+		reqLog.requestBodyBytes = nil
 	}
 	reqLog.RequestBody = maybeSanitizeRequestLogPayload(reqLog, reqLog.RequestBody)
 	materializeRequestLogResponseBody(reqLog)
@@ -3931,8 +4411,14 @@ func ensureRequestLogTableWithDB(db *sql.DB) error {
 		platform TEXT,
 		model TEXT,
 		requested_model TEXT DEFAULT '',
+		mapped_model TEXT DEFAULT '',
+		model_mapping_pattern TEXT DEFAULT '',
+		model_mapping_target TEXT DEFAULT '',
+		model_override TEXT DEFAULT '',
+		model_route_captured INTEGER DEFAULT 0,
 		response_model TEXT DEFAULT '',
 		reasoning_effort TEXT DEFAULT '',
+		reasoning_effort_source TEXT DEFAULT '',
 		user_agent TEXT DEFAULT '',
 		provider_id TEXT DEFAULT '',
 		provider TEXT,
@@ -3947,6 +4433,20 @@ func ensureRequestLogTableWithDB(db *sql.DB) error {
 		is_stream INTEGER DEFAULT 0,
 		duration_sec REAL DEFAULT 0,
 		first_token_sec REAL DEFAULT 0,
+		proxy_prepare_ms REAL DEFAULT 0,
+		dns_ms REAL DEFAULT 0,
+		connect_ms REAL DEFAULT 0,
+		tls_ms REAL DEFAULT 0,
+		upstream_ttfb_ms REAL DEFAULT 0,
+		proxy_stream_delay_ms REAL DEFAULT 0,
+		connection_reused INTEGER DEFAULT 0,
+		stream_last_event TEXT DEFAULT '',
+		stream_terminal_event TEXT DEFAULT '',
+		stream_error_kind TEXT DEFAULT '',
+		stream_compaction_requested INTEGER DEFAULT 0,
+		stream_compaction_observed INTEGER DEFAULT 0,
+		stream_bytes INTEGER DEFAULT 0,
+		upstream_protocol TEXT DEFAULT '',
 		total_cost REAL DEFAULT 0,
 		group_multiplier REAL DEFAULT 1,
 		price_source TEXT DEFAULT '',
@@ -3974,9 +4474,13 @@ func ensureRequestLogTableWithDB(db *sql.DB) error {
 			request_body_truncated INTEGER DEFAULT 0,
 			response_body_truncated INTEGER DEFAULT 0,
 			payload_bytes INTEGER DEFAULT 0,
-			payload_captured INTEGER DEFAULT 0,
-			error_read_at TEXT DEFAULT '',
-			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		payload_captured INTEGER DEFAULT 0,
+		error_read_at TEXT DEFAULT '',
+		data_source TEXT NOT NULL DEFAULT 'proxy',
+		source_record_id TEXT NOT NULL DEFAULT '',
+		session_id TEXT NOT NULL DEFAULT '',
+		dedup_core TEXT NOT NULL DEFAULT '',
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		)`
 
 	if _, err := db.Exec(createTableSQL); err != nil {
@@ -4002,6 +4506,48 @@ func ensureRequestLogTableWithDB(db *sql.DB) error {
 	if err := ensureRequestLogColumn(db, "first_token_sec", "REAL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := ensureRequestLogColumn(db, "proxy_prepare_ms", "REAL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "dns_ms", "REAL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "connect_ms", "REAL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "tls_ms", "REAL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "upstream_ttfb_ms", "REAL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "proxy_stream_delay_ms", "REAL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "connection_reused", "INTEGER DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "stream_last_event", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "stream_terminal_event", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "stream_error_kind", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "stream_compaction_requested", "INTEGER DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "stream_compaction_observed", "INTEGER DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "stream_bytes", "INTEGER DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "upstream_protocol", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
 	if err := ensureRequestLogColumn(db, "total_cost", "REAL DEFAULT 0"); err != nil {
 		return err
 	}
@@ -4014,10 +4560,28 @@ func ensureRequestLogTableWithDB(db *sql.DB) error {
 	if err := ensureRequestLogColumn(db, "requested_model", "TEXT DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := ensureRequestLogColumn(db, "mapped_model", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "model_mapping_pattern", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "model_mapping_target", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "model_override", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "model_route_captured", "INTEGER DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := ensureRequestLogColumn(db, "response_model", "TEXT DEFAULT ''"); err != nil {
 		return err
 	}
 	if err := ensureRequestLogColumn(db, "reasoning_effort", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "reasoning_effort_source", "TEXT DEFAULT ''"); err != nil {
 		return err
 	}
 	if err := ensureRequestLogColumn(db, "user_agent", "TEXT DEFAULT ''"); err != nil {
@@ -4110,6 +4674,18 @@ func ensureRequestLogTableWithDB(db *sql.DB) error {
 	if err := ensureRequestLogColumn(db, "error_read_at", "TEXT DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := ensureRequestLogColumn(db, "data_source", "TEXT NOT NULL DEFAULT 'proxy'"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "source_record_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "session_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "dedup_core", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	if err := backfillRequestLogPayloadMetricsWithDB(db); err != nil {
 		return err
 	}
@@ -4129,6 +4705,9 @@ func ensureRequestLogTableWithDB(db *sql.DB) error {
 		return err
 	}
 	if err := ensureRequestLogIndex(db, "idx_request_log_platform_provider_error_read_at", "platform, provider, error_read_at, created_at"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogSourceStorageWithDB(db); err != nil {
 		return err
 	}
 
@@ -4323,6 +4902,42 @@ func updateFirstTokenFromPayload(payload string, kind string, reqLog *ReqeustLog
 	}
 }
 
+func isResponsesCompactionRequest(body []byte) bool {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return false
+	}
+
+	for _, item := range gjson.GetBytes(body, "input").Array() {
+		itemType := strings.TrimSpace(item.Get("type").String())
+		if (itemType == "context_compaction" || itemType == "compaction") && !item.Get("encrypted_content").Exists() {
+			return true
+		}
+	}
+	for _, item := range gjson.GetBytes(body, "context_management").Array() {
+		if strings.TrimSpace(item.Get("type").String()) == "compaction" {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeStreamEventType(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > 128 {
+		return ""
+	}
+	for _, char := range value {
+		if (char >= 'a' && char <= 'z') ||
+			(char >= 'A' && char <= 'Z') ||
+			(char >= '0' && char <= '9') ||
+			char == '.' || char == '_' || char == '-' {
+			continue
+		}
+		return ""
+	}
+	return value
+}
+
 func updateStreamLifecycleFromPayload(kind string, payload string, reqLog *ReqeustLog) {
 	if reqLog == nil || !reqLog.IsStream {
 		return
@@ -4331,11 +4946,24 @@ func updateStreamLifecycleFromPayload(kind string, payload string, reqLog *Reqeu
 		return
 	}
 
+	eventType := normalizeStreamEventType(gjson.Get(payload, "type").String())
+	if eventType == "" {
+		return
+	}
+	reqLog.StreamLastEvent = eventType
+	if eventType == "response.output_item.done" {
+		itemType := strings.TrimSpace(gjson.Get(payload, "item.type").String())
+		if itemType == "context_compaction" || itemType == "compaction" {
+			reqLog.StreamCompactionObserved = true
+		}
+	}
+
 	eventType, completed, failureMessage, terminal := detectOpenAIResponsesStreamTerminalState(payload)
 	if !terminal {
 		return
 	}
 
+	reqLog.StreamTerminalEvent = eventType
 	reqLog.streamTerminalEvent = eventType
 	if completed {
 		reqLog.streamFailureMessage = ""
@@ -4488,6 +5116,47 @@ func validateStreamCompletion(kind string, reqLog *ReqeustLog) error {
 			return fmt.Errorf("%w: %s (%s)", errIncompleteStream, reqLog.streamTerminalEvent, msg)
 		}
 		return fmt.Errorf("%w: %s", errIncompleteStream, reqLog.streamTerminalEvent)
+	}
+}
+
+func classifyStreamErrorKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, errClientAbort) || errors.Is(err, context.Canceled) || isClientWriteAbortError(err) {
+		return "client_abort"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return "unexpected_eof"
+	}
+
+	message := strings.ToLower(strings.TrimSpace(err.Error()))
+	switch {
+	case errors.Is(err, errIncompleteStream) && strings.Contains(message, "empty upstream stream"):
+		return "empty_stream"
+	case errors.Is(err, errIncompleteStream) && strings.Contains(message, "missing response.completed"):
+		return "missing_terminal"
+	case strings.Contains(message, "connection reset by peer"), strings.Contains(message, "connection reset"):
+		return "connection_reset"
+	case strings.Contains(message, "timeout"), strings.Contains(message, "timed out"):
+		return "timeout"
+	case strings.Contains(message, "unexpected eof"):
+		return "unexpected_eof"
+	case errors.Is(err, errIncompleteStream):
+		return "terminal_failure"
+	case strings.Contains(message, "error writing response"), strings.Contains(message, "error copying response"):
+		return "downstream_write"
+	case strings.Contains(message, "error streaming response"), strings.Contains(message, "error reading"):
+		return "upstream_read"
+	default:
+		return "stream_error"
 	}
 }
 
@@ -4671,8 +5340,14 @@ type ReqeustLog struct {
 	Platform                  string  `json:"platform"` // claude、codex 或 gemini
 	Model                     string  `json:"model"`
 	RequestedModel            string  `json:"requested_model,omitempty"`
+	MappedModel               string  `json:"mapped_model,omitempty"`
+	ModelMappingPattern       string  `json:"model_mapping_pattern,omitempty"`
+	ModelMappingTarget        string  `json:"model_mapping_target,omitempty"`
+	ModelOverride             string  `json:"model_override,omitempty"`
+	ModelRouteCaptured        bool    `json:"model_route_captured"`
 	ResponseModel             string  `json:"response_model,omitempty"`
 	ReasoningEffort           string  `json:"reasoning_effort,omitempty"`
+	ReasoningEffortSource     string  `json:"reasoning_effort_source,omitempty"`
 	UserAgent                 string  `json:"user_agent,omitempty"`
 	ProviderID                string  `json:"provider_id,omitempty"`
 	Provider                  string  `json:"provider"` // provider name
@@ -4688,6 +5363,20 @@ type ReqeustLog struct {
 	IsStream                  bool    `json:"is_stream"`
 	DurationSec               float64 `json:"duration_sec"`
 	FirstTokenSec             float64 `json:"first_token_sec"`
+	ProxyPrepareMs            float64 `json:"proxy_prepare_ms"`
+	DNSMs                     float64 `json:"dns_ms"`
+	ConnectMs                 float64 `json:"connect_ms"`
+	TLSMs                     float64 `json:"tls_ms"`
+	UpstreamTTFBMs            float64 `json:"upstream_ttfb_ms"`
+	ProxyStreamDelayMs        float64 `json:"proxy_stream_delay_ms"`
+	ConnectionReused          bool    `json:"connection_reused"`
+	StreamLastEvent           string  `json:"stream_last_event,omitempty"`
+	StreamTerminalEvent       string  `json:"stream_terminal_event,omitempty"`
+	StreamErrorKind           string  `json:"stream_error_kind,omitempty"`
+	StreamCompactionRequested bool    `json:"stream_compaction_requested"`
+	StreamCompactionObserved  bool    `json:"stream_compaction_observed"`
+	StreamBytes               int64   `json:"stream_bytes"`
+	UpstreamProtocol          string  `json:"upstream_protocol,omitempty"`
 	CreatedAt                 string  `json:"created_at"`
 	ErrorReadAt               string  `json:"error_read_at,omitempty"`
 	InputCost                 float64 `json:"input_cost"`
@@ -4701,6 +5390,7 @@ type ReqeustLog struct {
 	GroupMultiplier           float64 `json:"group_multiplier"`
 	HasPricing                bool    `json:"has_pricing"`
 	MatchedPricingModel       string  `json:"matched_pricing_model,omitempty"`
+	EffectivePricingModel     string  `json:"effective_pricing_model,omitempty"`
 	ProviderPricingAvailable  bool    `json:"provider_pricing_available"`
 	ProviderQuotaType         int     `json:"provider_quota_type"`
 	ProviderInputUSDPerM      float64 `json:"provider_input_usd_per_m"`
@@ -4717,6 +5407,10 @@ type ReqeustLog struct {
 	ResponseBodyTruncated     bool    `json:"response_body_truncated"`
 	PayloadBytes              int64   `json:"payload_bytes"`
 	PayloadCaptured           bool    `json:"payload_captured"`
+	DataSource                string  `json:"data_source,omitempty"`
+	SourceRecordID            string  `json:"source_record_id,omitempty"`
+	SessionID                 string  `json:"session_id,omitempty"`
+	DedupCore                 string  `json:"-"`
 
 	CapturePayload  bool `json:"-"`
 	SanitizePayload bool `json:"-"`
@@ -4727,6 +5421,7 @@ type ReqeustLog struct {
 	RequestStartedAt time.Time `json:"-"`
 
 	responseBodyBuffer       []byte
+	requestBodyBytes         []byte
 	streamCompletionRequired bool
 	streamTerminalEvent      string
 	streamFailureMessage     string
@@ -5140,19 +5835,383 @@ func resolveModelFromRequestBody(bodyBytes []byte, fallback string) string {
 	return fallback
 }
 
+func resolveProviderModelWithoutBodyCopy(provider Provider, requestedModel string) string {
+	effectiveModel := provider.GetEffectiveModel(requestedModel)
+	if override, ok := resolveProviderModelOverride(provider); ok {
+		return override
+	}
+	return effectiveModel
+}
+
+func resolveProviderModelOverride(provider Provider) (string, bool) {
+	override, exists := provider.RequestBodyOverrides["model"]
+	if !exists {
+		return "", false
+	}
+	modelOnlyBody, err := sjson.SetBytes([]byte(`{"model":""}`), "model", override)
+	if err != nil {
+		return "", false
+	}
+	model := strings.TrimSpace(gjson.GetBytes(modelOnlyBody, "model").String())
+	return model, model != ""
+}
+
 type providerRequestPlan struct {
 	OriginalBodyBytes          []byte
 	BodyBytes                  []byte
 	ContinuationRetryBodyBytes []byte
 	EffectiveModel             string
+	MappedModel                string
+	ModelMappingPattern        string
+	ModelMappingTarget         string
+	ModelMappingSupports1M     bool
+	ModelOverride              string
+	ModelRouteCaptured         bool
+	Reasoning                  providerRequestReasoningMetadata
+	Parameters                 []ProviderConcurrencyRequestParameter
+	ParameterProtocol          string
 	EffectiveEndpoint          string
 	PromptCacheKey             string
 	ContinuationSessionKey     string
 	PreviousResponseID         string
 }
 
+type providerRequestReasoningMetadata struct {
+	Effort              string
+	Source              string
+	TargetPath          string
+	ModelMappingApplied bool
+}
+
+const (
+	reasoningEffortSourceRequest             = "request"
+	reasoningEffortSourceRequestBodyOverride = "request_body_override"
+	reasoningEffortSourceModelMapping        = "model_mapping"
+	providerRequestParameterReasoningEffort  = "reasoning_effort"
+	providerRequestParameterMaxOutputTokens  = "max_output_tokens"
+	providerRequestProtocolAnthropic         = "anthropic"
+	providerRequestProtocolOpenAIChat        = "openai_chat"
+	providerRequestProtocolOpenAIResponses   = "openai_responses"
+	providerRequestProtocolGemini            = "gemini"
+	claudeOneMContextBeta                    = "context-1m-2025-08-07"
+)
+
+type providerRequestScalarMetadata struct {
+	Value      string
+	TargetPath string
+}
+
+func providerRequestProtocolForInput(endpoint string) string {
+	switch strings.TrimSpace(endpoint) {
+	case "/responses":
+		return providerRequestProtocolOpenAIResponses
+	case "/v1/chat/completions":
+		return providerRequestProtocolOpenAIChat
+	default:
+		return providerRequestProtocolAnthropic
+	}
+}
+
+func providerRequestProtocolForOutput(endpoint string, apiFormat string) string {
+	if strings.TrimSpace(endpoint) == "/responses" {
+		return providerRequestProtocolOpenAIResponses
+	}
+	switch normalizeClaudeAPIFormat(apiFormat) {
+	case claudeAPIFormatOpenAIResponse:
+		return providerRequestProtocolOpenAIResponses
+	case claudeAPIFormatOpenAIChat:
+		return providerRequestProtocolOpenAIChat
+	default:
+		return providerRequestProtocolAnthropic
+	}
+}
+
+func requestMaxOutputPaths(protocol string) []string {
+	switch protocol {
+	case providerRequestProtocolOpenAIResponses:
+		return []string{"max_output_tokens", "max_completion_tokens", "max_tokens"}
+	case providerRequestProtocolOpenAIChat:
+		return []string{"max_completion_tokens", "max_tokens", "max_output_tokens"}
+	case providerRequestProtocolGemini:
+		return []string{
+			"generationConfig.maxOutputTokens",
+			"generationConfig.max_output_tokens",
+			"generation_config.maxOutputTokens",
+			"generation_config.max_output_tokens",
+			"maxOutputTokens",
+			"max_output_tokens",
+		}
+	default:
+		return []string{"max_tokens", "max_output_tokens", "max_completion_tokens"}
+	}
+}
+
+func normalizeRequestParameterScalar(result gjson.Result) string {
+	if !result.Exists() {
+		return ""
+	}
+	switch result.Type {
+	case gjson.Number:
+		return strings.TrimSpace(result.Raw)
+	case gjson.String:
+		return strings.TrimSpace(result.String())
+	default:
+		return ""
+	}
+}
+
+func requestMaxOutputMetadata(body []byte, protocol string) providerRequestScalarMetadata {
+	for _, path := range requestMaxOutputPaths(protocol) {
+		if value := normalizeRequestParameterScalar(gjson.GetBytes(body, path)); value != "" {
+			return providerRequestScalarMetadata{Value: value, TargetPath: path}
+		}
+	}
+	return providerRequestScalarMetadata{}
+}
+
+func requestBodyOverridesMaxOutput(originalBody []byte, mergedBody []byte, overrides map[string]interface{}, protocol string) bool {
+	if len(overrides) == 0 {
+		return false
+	}
+	original := requestMaxOutputMetadata(originalBody, protocol)
+	merged := requestMaxOutputMetadata(mergedBody, protocol)
+	if merged.Value == "" {
+		return false
+	}
+	if original.Value != merged.Value || original.TargetPath != merged.TargetPath {
+		return true
+	}
+	paths := make(map[string]struct{})
+	collectRequestBodyOverridePaths(overrides, "", paths)
+	for path := range paths {
+		if path == merged.TargetPath || strings.HasPrefix(merged.TargetPath, path+".") {
+			return true
+		}
+	}
+	return false
+}
+
+func buildProviderRequestParameters(
+	originalBody []byte,
+	actualBody []byte,
+	requestedModel string,
+	reasoning providerRequestReasoningMetadata,
+	maxOutputOverridden bool,
+	inputProtocol string,
+	actualProtocol string,
+) []ProviderConcurrencyRequestParameter {
+	requestedReasoning := requestReasoningMetadata(originalBody, requestedModel)
+	requestedMaxOutput := requestMaxOutputMetadata(originalBody, inputProtocol)
+	actualMaxOutput := requestMaxOutputMetadata(actualBody, actualProtocol)
+	maxOutputSource := ""
+	if actualMaxOutput.Value != "" {
+		if maxOutputOverridden {
+			maxOutputSource = reasoningEffortSourceRequestBodyOverride
+		} else {
+			maxOutputSource = reasoningEffortSourceRequest
+		}
+	}
+	return []ProviderConcurrencyRequestParameter{
+		{
+			Key:            providerRequestParameterReasoningEffort,
+			RequestedValue: requestedReasoning.Effort,
+			ActualValue:    reasoning.Effort,
+			Source:         reasoning.Source,
+		},
+		{
+			Key:            providerRequestParameterMaxOutputTokens,
+			RequestedValue: requestedMaxOutput.Value,
+			ActualValue:    actualMaxOutput.Value,
+			Source:         maxOutputSource,
+		},
+	}
+}
+
+func refreshProviderRequestParameters(
+	parameters []ProviderConcurrencyRequestParameter,
+	actualBody []byte,
+	reasoning providerRequestReasoningMetadata,
+	actualProtocol string,
+) []ProviderConcurrencyRequestParameter {
+	refreshed := cloneProviderConcurrencyRequestParameters(parameters)
+	actualMaxOutput := requestMaxOutputMetadata(actualBody, actualProtocol)
+	for index := range refreshed {
+		switch refreshed[index].Key {
+		case providerRequestParameterReasoningEffort:
+			refreshed[index].ActualValue = reasoning.Effort
+			refreshed[index].Source = reasoning.Source
+		case providerRequestParameterMaxOutputTokens:
+			refreshed[index].ActualValue = actualMaxOutput.Value
+			if actualMaxOutput.Value == "" {
+				refreshed[index].Source = ""
+			}
+		}
+	}
+	return refreshed
+}
+
+func requestReasoningMetadata(bodyBytes []byte, requestedModel string) providerRequestReasoningMetadata {
+	for _, path := range []string{
+		"reasoning.effort",
+		"reasoning_effort",
+		"output_config.effort",
+		"thinkingConfig.thinkingLevel",
+		"generationConfig.thinkingConfig.thinkingLevel",
+		"generationConfig.thinkingConfig.thinking_level",
+		"generation_config.thinking_config.thinking_level",
+		"generation_config.thinking_config.thinkingLevel",
+	} {
+		if effort := normalizeRequestLogReasoningEffort(gjson.GetBytes(bodyBytes, path).String()); effort != "" {
+			return providerRequestReasoningMetadata{Effort: effort, TargetPath: path}
+		}
+	}
+
+	thinkingType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(bodyBytes, "thinking.type").String()))
+	switch thinkingType {
+	case "adaptive":
+		return providerRequestReasoningMetadata{Effort: "xhigh", TargetPath: "thinking.type"}
+	case "enabled":
+		path := "thinking.type"
+		budget := gjson.GetBytes(bodyBytes, "thinking.budget_tokens")
+		if budget.Exists() {
+			path = "thinking.budget_tokens"
+		}
+		return providerRequestReasoningMetadata{Effort: resolveReasoningEffortFromThinkingBudget(budget.Int()), TargetPath: path}
+	}
+
+	for _, path := range []string{
+		"thinkingConfig.thinkingBudget",
+		"thinkingConfig.thinking_budget",
+		"generationConfig.thinkingConfig.thinkingBudget",
+		"generationConfig.thinkingConfig.thinking_budget",
+		"generation_config.thinking_config.thinkingBudget",
+		"generation_config.thinking_config.thinking_budget",
+	} {
+		if budget := gjson.GetBytes(bodyBytes, path); budget.Exists() {
+			if effort := resolveReasoningEffortFromGeminiThinkingBudget(budget.Int()); effort != "" {
+				return providerRequestReasoningMetadata{Effort: effort, TargetPath: path}
+			}
+			return providerRequestReasoningMetadata{}
+		}
+	}
+
+	if effort := extractRequestLogReasoningEffort(bodyBytes, requestedModel); effort != "" {
+		return providerRequestReasoningMetadata{Effort: effort, TargetPath: "model"}
+	}
+	return providerRequestReasoningMetadata{}
+}
+
+func requestHasReasoningEffortSignal(bodyBytes []byte, endpoint string) bool {
+	metadata := requestReasoningMetadata(bodyBytes, "")
+	if endpoint == "/responses" {
+		return metadata.TargetPath == "reasoning.effort"
+	}
+	return metadata.Effort != ""
+}
+
+func collectRequestBodyOverridePaths(overrides map[string]interface{}, prefix string, paths map[string]struct{}) {
+	for key, value := range overrides {
+		if strings.TrimSpace(key) == "" {
+			continue
+		}
+		path := key
+		if prefix != "" {
+			path = prefix + "." + key
+		}
+		if nested, ok := value.(map[string]interface{}); ok && len(nested) > 0 {
+			collectRequestBodyOverridePaths(nested, path, paths)
+			continue
+		}
+		paths[path] = struct{}{}
+	}
+}
+
+func requestBodyOverridesReasoningEffort(originalBody []byte, mergedBody []byte, overrides map[string]interface{}) bool {
+	if len(overrides) == 0 {
+		return false
+	}
+	original := requestReasoningMetadata(originalBody, "")
+	merged := requestReasoningMetadata(mergedBody, "")
+	if merged.Effort == "" {
+		return false
+	}
+	if original.Effort != merged.Effort || original.TargetPath != merged.TargetPath {
+		return true
+	}
+	paths := make(map[string]struct{})
+	collectRequestBodyOverridePaths(overrides, "", paths)
+	for path := range paths {
+		if path == merged.TargetPath || strings.HasPrefix(merged.TargetPath, path+".") {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeMappedReasoningEffort(effort string, endpoint string, apiFormat string) string {
+	normalized := strings.TrimSpace(effort)
+	if strings.EqualFold(normalized, "max") && (endpoint == "/responses" || normalizeClaudeAPIFormat(apiFormat) != claudeAPIFormatAnthropic) {
+		return "xhigh"
+	}
+	return normalized
+}
+
+func applyMappedReasoningEffort(bodyBytes []byte, endpoint string, apiFormat string, effort string) ([]byte, error) {
+	normalizedEffort := normalizeMappedReasoningEffort(effort, endpoint, apiFormat)
+	if normalizedEffort == "" {
+		return bodyBytes, nil
+	}
+
+	path := mappedReasoningEffortTargetPath(endpoint, apiFormat)
+	modified, err := sjson.SetBytes(bodyBytes, path, normalizedEffort)
+	if err != nil {
+		return bodyBytes, fmt.Errorf("设置模型映射思考强度失败: %w", err)
+	}
+	return modified, nil
+}
+
+func mappedReasoningEffortTargetPath(endpoint string, apiFormat string) string {
+	if endpoint == "/responses" || normalizeClaudeAPIFormat(apiFormat) == claudeAPIFormatOpenAIResponse {
+		return "reasoning.effort"
+	}
+	if normalizeClaudeAPIFormat(apiFormat) == claudeAPIFormatOpenAIChat {
+		return "reasoning_effort"
+	}
+	return "output_config.effort"
+}
+
+func buildProviderRequestReasoningMetadata(bodyBytes []byte, requestedModel string, hasRequestBodyOverride bool, modelMappingTargetPath string) providerRequestReasoningMetadata {
+	metadata := requestReasoningMetadata(bodyBytes, requestedModel)
+	if metadata.Effort == "" {
+		return metadata
+	}
+	if modelMappingTargetPath != "" && metadata.TargetPath == modelMappingTargetPath && gjson.GetBytes(bodyBytes, modelMappingTargetPath).Exists() {
+		metadata.Source = reasoningEffortSourceModelMapping
+		metadata.ModelMappingApplied = true
+		return metadata
+	}
+	if hasRequestBodyOverride {
+		metadata.Source = reasoningEffortSourceRequestBodyOverride
+	} else {
+		metadata.Source = reasoningEffortSourceRequest
+	}
+	return metadata
+}
+
+func refreshProviderRequestReasoningMetadata(bodyBytes []byte, requestedModel string, previous providerRequestReasoningMetadata) providerRequestReasoningMetadata {
+	metadata := requestReasoningMetadata(bodyBytes, requestedModel)
+	if metadata.Effort == "" || metadata.TargetPath != previous.TargetPath {
+		return metadata
+	}
+	metadata.Source = previous.Source
+	metadata.ModelMappingApplied = previous.ModelMappingApplied
+	return metadata
+}
+
 func (prs *ProviderRelayService) buildProviderRequestPlan(provider Provider, bodyBytes []byte, endpoint string, requestedModel string) (providerRequestPlan, error) {
-	effectiveModel := provider.GetEffectiveModel(requestedModel)
+	mappingDetail := provider.resolveModelMappingDetail(requestedModel)
+	effectiveModel := mappingDetail.MappedModel
+	modelOverride, _ := resolveProviderModelOverride(provider)
 	currentBodyBytes := bodyBytes
 
 	if effectiveModel != requestedModel && requestedModel != "" {
@@ -5163,6 +6222,7 @@ func (prs *ProviderRelayService) buildProviderRequestPlan(provider Provider, bod
 		currentBodyBytes = modifiedBody
 	}
 
+	bodyBeforeOverrides := currentBodyBytes
 	if len(provider.RequestBodyOverrides) > 0 {
 		modifiedBody, err := ApplyRequestBodyOverrides(currentBodyBytes, provider.RequestBodyOverrides)
 		if err != nil {
@@ -5170,6 +6230,14 @@ func (prs *ProviderRelayService) buildProviderRequestPlan(provider Provider, bod
 		}
 		currentBodyBytes = modifiedBody
 	}
+	hasRequestBodyReasoningOverride := requestBodyOverridesReasoningEffort(bodyBeforeOverrides, currentBodyBytes, provider.RequestBodyOverrides)
+	inputProtocol := providerRequestProtocolForInput(endpoint)
+	actualProtocol := providerRequestProtocolForOutput(endpoint, resolveClaudeAPIFormat(provider))
+	hasRequestBodyMaxOutputOverride := requestBodyOverridesMaxOutput(bodyBeforeOverrides, currentBodyBytes, provider.RequestBodyOverrides, inputProtocol)
+	shouldApplyMappedReasoningEffort := mappingDetail.Matched &&
+		mappingDetail.ReasoningEffort != "" &&
+		requestHasReasoningEffortSignal(currentBodyBytes, endpoint)
+	mappedReasoningEffortTarget := ""
 
 	currentBodyBytes = applyProviderAnthropicCacheTTLOverride(provider, endpoint, currentBodyBytes)
 
@@ -5187,6 +6255,13 @@ func (prs *ProviderRelayService) buildProviderRequestPlan(provider Provider, bod
 				return providerRequestPlan{}, err
 			}
 			currentBodyBytes = modifiedBody
+			if shouldApplyMappedReasoningEffort {
+				currentBodyBytes, err = applyMappedReasoningEffort(currentBodyBytes, endpoint, resolveClaudeAPIFormat(provider), mappingDetail.ReasoningEffort)
+				if err != nil {
+					return providerRequestPlan{}, err
+				}
+				mappedReasoningEffortTarget = mappedReasoningEffortTargetPath(endpoint, resolveClaudeAPIFormat(provider))
+			}
 			currentBodyBytes = prs.removeRememberedUnsupportedOptionalParams(provider, effectiveEndpoint, currentBodyBytes)
 			if resolveClaudeAPIFormat(provider) == claudeAPIFormatOpenAIResponse {
 				continuationSessionKey = deriveClaudeResponsesContinuationSessionKey(claudeBodyBytes)
@@ -5214,11 +6289,21 @@ func (prs *ProviderRelayService) buildProviderRequestPlan(provider Provider, bod
 				if previousResponseID == "" {
 					currentBodyBytes = baseResponsesBodyBytes
 				}
+				reasoning := buildProviderRequestReasoningMetadata(currentBodyBytes, requestedModel, hasRequestBodyReasoningOverride, mappedReasoningEffortTarget)
 				return providerRequestPlan{
 					OriginalBodyBytes:          bodyBytes,
 					BodyBytes:                  currentBodyBytes,
 					ContinuationRetryBodyBytes: continuationRetryBodyBytes,
 					EffectiveModel:             resolveModelFromRequestBody(currentBodyBytes, effectiveModel),
+					MappedModel:                mappedModelForRoute(mappingDetail),
+					ModelMappingPattern:        mappingDetail.Pattern,
+					ModelMappingTarget:         mappingDetail.TargetPattern,
+					ModelMappingSupports1M:     mappingDetail.Supports1M,
+					ModelOverride:              modelOverride,
+					ModelRouteCaptured:         true,
+					Reasoning:                  reasoning,
+					Parameters:                 buildProviderRequestParameters(bodyBytes, currentBodyBytes, requestedModel, reasoning, hasRequestBodyMaxOutputOverride, inputProtocol, actualProtocol),
+					ParameterProtocol:          actualProtocol,
 					EffectiveEndpoint:          effectiveEndpoint,
 					PromptCacheKey:             promptCacheKey,
 					ContinuationSessionKey:     continuationSessionKey,
@@ -5227,17 +6312,42 @@ func (prs *ProviderRelayService) buildProviderRequestPlan(provider Provider, bod
 			}
 		}
 	}
+	if shouldApplyMappedReasoningEffort && mappedReasoningEffortTarget == "" {
+		var err error
+		currentBodyBytes, err = applyMappedReasoningEffort(currentBodyBytes, endpoint, resolveClaudeAPIFormat(provider), mappingDetail.ReasoningEffort)
+		if err != nil {
+			return providerRequestPlan{}, err
+		}
+		mappedReasoningEffortTarget = mappedReasoningEffortTargetPath(endpoint, resolveClaudeAPIFormat(provider))
+	}
 
+	reasoning := buildProviderRequestReasoningMetadata(currentBodyBytes, requestedModel, hasRequestBodyReasoningOverride, mappedReasoningEffortTarget)
 	return providerRequestPlan{
 		OriginalBodyBytes:          bodyBytes,
 		BodyBytes:                  currentBodyBytes,
 		ContinuationRetryBodyBytes: nil,
 		EffectiveModel:             resolveModelFromRequestBody(currentBodyBytes, effectiveModel),
+		MappedModel:                mappedModelForRoute(mappingDetail),
+		ModelMappingPattern:        mappingDetail.Pattern,
+		ModelMappingTarget:         mappingDetail.TargetPattern,
+		ModelMappingSupports1M:     mappingDetail.Supports1M,
+		ModelOverride:              modelOverride,
+		ModelRouteCaptured:         true,
+		Reasoning:                  reasoning,
+		Parameters:                 buildProviderRequestParameters(bodyBytes, currentBodyBytes, requestedModel, reasoning, hasRequestBodyMaxOutputOverride, inputProtocol, actualProtocol),
+		ParameterProtocol:          actualProtocol,
 		EffectiveEndpoint:          effectiveEndpoint,
 		PromptCacheKey:             promptCacheKey,
 		ContinuationSessionKey:     continuationSessionKey,
 		PreviousResponseID:         previousResponseID,
 	}, nil
+}
+
+func mappedModelForRoute(detail providerModelMappingDetail) string {
+	if !detail.Matched {
+		return ""
+	}
+	return strings.TrimSpace(detail.MappedModel)
 }
 
 func buildProviderRequestPlan(provider Provider, bodyBytes []byte, endpoint string, requestedModel string) (providerRequestPlan, error) {
@@ -5250,28 +6360,125 @@ func deriveClaudeResponsesContinuationSessionKey(bodyBytes []byte) string {
 		return ""
 	}
 
+	metadataKey := ""
 	if parsed := parseClaudeMetadataUserID(metadata.Get("user_id").String()); parsed != nil {
 		seed := strings.Join([]string{
 			strings.TrimSpace(parsed.DeviceID),
 			strings.TrimSpace(parsed.AccountUUID),
 			strings.TrimSpace(parsed.SessionID),
 		}, "|")
-		return "metadata-user-" + shortSHA256Hex(seed)
+		metadataKey = "metadata-user-" + shortSHA256Hex(seed)
 	}
 
-	for _, path := range []string{
-		"session_id",
-		"sessionId",
-		"conversation_id",
-		"conversationId",
-		"thread_id",
-		"threadId",
-	} {
-		if value := strings.TrimSpace(metadata.Get(path).String()); value != "" {
-			return "metadata-session-" + shortSHA256Hex(path+"="+value)
+	if metadataKey == "" {
+		for _, path := range []string{
+			"session_id",
+			"sessionId",
+			"conversation_id",
+			"conversationId",
+			"thread_id",
+			"threadId",
+		} {
+			if value := strings.TrimSpace(metadata.Get(path).String()); value != "" {
+				metadataKey = "metadata-session-" + shortSHA256Hex(path+"="+value)
+				break
+			}
+		}
+	}
+	if metadataKey == "" {
+		return ""
+	}
+	if agentIdentityKey := deriveClaudeResponsesAgentIdentityKey(bodyBytes); agentIdentityKey != "" {
+		return metadataKey + "-agent-id-" + agentIdentityKey
+	}
+	if isClaudeResponsesSubagentContext(bodyBytes) {
+		return ""
+	}
+
+	contextKey := deriveClaudeResponsesAgentContextKey(bodyBytes)
+	if contextKey == "" {
+		return ""
+	}
+	return metadataKey + "-agent-" + contextKey
+}
+
+func deriveClaudeResponsesAgentIdentityKey(bodyBytes []byte) string {
+	root := gjson.ParseBytes(bodyBytes)
+	for _, candidate := range []gjson.Result{root.Get("metadata"), root} {
+		if !candidate.Exists() || !candidate.IsObject() {
+			continue
+		}
+		for _, path := range []string{
+			"agent_id",
+			"agentId",
+			"subagent_id",
+			"subagentId",
+			"task_id",
+			"taskId",
+			"invocation_id",
+			"invocationId",
+			"parent_tool_use_id",
+			"parentToolUseId",
+		} {
+			if value := strings.TrimSpace(candidate.Get(path).String()); value != "" {
+				return shortSHA256Hex(path + "=" + value)
+			}
 		}
 	}
 	return ""
+}
+
+func isClaudeResponsesSubagentContext(bodyBytes []byte) bool {
+	body, err := decodeJSONMap(bodyBytes)
+	if err != nil {
+		return false
+	}
+	system := convertAnthropicSystemToResponsesContent(body["system"])
+	if len(system) == 0 {
+		return false
+	}
+	matched := strings.ToLower(claudeSubagentSystemPattern.FindString(canonicalJSONForSeed(system)))
+	return matched != "" && !strings.Contains(matched, "main")
+}
+
+func deriveClaudeResponsesAgentContextKey(bodyBytes []byte) string {
+	body, err := decodeJSONMap(bodyBytes)
+	if err != nil {
+		return ""
+	}
+
+	seedParts := make([]string, 0, 4)
+	if model := strings.TrimSpace(getString(body, "model")); model != "" {
+		seedParts = append(seedParts, "model="+model)
+	}
+
+	hasStableContext := false
+	if system := convertAnthropicSystemToResponsesContent(body["system"]); len(system) > 0 {
+		seedParts = append(seedParts, "system="+canonicalJSONForSeed(system))
+		hasStableContext = true
+	}
+	if tools, ok := body["tools"].([]interface{}); ok {
+		if normalizedTools := convertAnthropicToolsForOpenAI(tools, claudeAPIFormatOpenAIResponse); len(normalizedTools) > 0 {
+			seedParts = append(seedParts, "tools="+canonicalJSONForSeed(normalizedTools))
+			hasStableContext = true
+		}
+	}
+	if firstUser := firstClaudeUserMessageContent(body["messages"]); firstUser != nil {
+		normalizedInput, normalizeErr := convertAnthropicToResponsesInput(nil, []interface{}{
+			map[string]interface{}{
+				"role":    "user",
+				"content": firstUser,
+			},
+		})
+		if normalizeErr == nil && len(normalizedInput) > 0 {
+			seedParts = append(seedParts, "first_user="+canonicalJSONForSeed(normalizedInput))
+			hasStableContext = true
+		}
+	}
+	if !hasStableContext {
+		return ""
+	}
+	return shortSHA256Hex(strings.Join(seedParts, "|"))
 }
 
 type claudeMetadataUserIDParts struct {
@@ -6222,12 +7429,20 @@ func (prs *ProviderRelayService) getProviderRequestPlan(
 				strings.TrimSpace(plan.ContinuationSessionKey) != "" &&
 				strings.TrimSpace(plan.PreviousResponseID) != "" &&
 				prs.isClaudeResponsesContinuationDisabled(provider, plan.ContinuationSessionKey) {
-				return prs.buildProviderRequestPlan(provider, bodyBytes, endpoint, requestedModel)
+				refreshed, err := prs.buildProviderRequestPlan(provider, bodyBytes, endpoint, requestedModel)
+				if err == nil {
+					plans[providerRefFromProvider(provider)] = refreshed
+				}
+				return refreshed, err
 			}
 			return plan, nil
 		}
 	}
-	return prs.buildProviderRequestPlan(provider, bodyBytes, endpoint, requestedModel)
+	plan, err := prs.buildProviderRequestPlan(provider, bodyBytes, endpoint, requestedModel)
+	if err == nil && plans != nil {
+		plans[providerRefFromProvider(provider)] = plan
+	}
+	return plan, err
 }
 
 func displayModelForLog(model string) string {
@@ -6243,6 +7458,23 @@ func buildGeminiRequestBody(bodyBytes []byte, provider GeminiProvider) ([]byte, 
 		return bodyBytes, nil
 	}
 	return ApplyRequestBodyOverrides(bodyBytes, provider.RequestBodyOverrides)
+}
+
+func applyGeminiRequestLogReasoning(requestLog *ReqeustLog, originalBody []byte, currentBody []byte, overrides map[string]interface{}) {
+	if requestLog == nil {
+		return
+	}
+	metadata := requestReasoningMetadata(currentBody, requestLog.RequestedModel)
+	requestLog.ReasoningEffort = metadata.Effort
+	requestLog.ReasoningEffortSource = ""
+	if metadata.Effort == "" {
+		return
+	}
+	if requestBodyOverridesReasoningEffort(originalBody, currentBody, overrides) {
+		requestLog.ReasoningEffortSource = reasoningEffortSourceRequestBodyOverride
+	} else {
+		requestLog.ReasoningEffortSource = reasoningEffortSourceRequest
+	}
 }
 
 // geminiProxyHandler 处理 Gemini API 请求（支持 Level 分组降级和黑名单）
@@ -6381,7 +7613,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 			_ = GlobalDBQueueLogs.ExecBatchCtx(ctx, `
 					INSERT INTO request_log (
 						platform, model, requested_model, response_model, provider_id, provider, http_code,
-						reasoning_effort, user_agent,
+						reasoning_effort, reasoning_effort_source, user_agent,
 						input_tokens, output_tokens, cache_create_tokens, ephemeral_5m_tokens, ephemeral_1h_tokens, cache_read_tokens,
 						reasoning_tokens, is_stream, duration_sec, first_token_sec, total_cost, group_multiplier, price_source,
 						input_cost, output_cost, reasoning_cost, cache_create_cost, cache_read_cost,
@@ -6389,11 +7621,12 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 						provider_pricing_available, provider_quota_type, provider_input_usd_per_m, provider_output_usd_per_m,
 						provider_per_call_unified, provider_per_call_input, provider_per_call_output,
 						provider_per_call_unified_set, provider_per_call_input_set, provider_per_call_output_set,
-						request_body, response_body, request_body_truncated, response_body_truncated, payload_bytes, payload_captured
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+						request_body, response_body, request_body_truncated, response_body_truncated, payload_bytes, payload_captured,
+						data_source, dedup_core
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				`,
 				requestLog.Platform, requestLog.Model, requestLog.RequestedModel, requestLog.ResponseModel, requestLog.ProviderID, requestLog.Provider, requestLog.HttpCode,
-				requestLog.ReasoningEffort, requestLog.UserAgent,
+				requestLog.ReasoningEffort, requestLog.ReasoningEffortSource, requestLog.UserAgent,
 				requestLog.InputTokens, requestLog.OutputTokens, requestLog.CacheCreateTokens, requestLog.Ephemeral5mTokens, requestLog.Ephemeral1hTokens,
 				requestLog.CacheReadTokens, requestLog.ReasoningTokens,
 				boolToInt(requestLog.IsStream), requestLog.DurationSec, requestLog.FirstTokenSec, requestLog.TotalCost, requestLog.GroupMultiplier, requestLog.PriceSource,
@@ -6403,6 +7636,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 				requestLog.ProviderPerCallUnified, requestLog.ProviderPerCallInput, requestLog.ProviderPerCallOutput,
 				boolToInt(requestLog.ProviderPerCallUnifiedSet), boolToInt(requestLog.ProviderPerCallInputSet), boolToInt(requestLog.ProviderPerCallOutputSet),
 				requestLog.RequestBody, requestLog.ResponseBody, boolToInt(requestLog.RequestBodyTruncated), boolToInt(requestLog.ResponseBodyTruncated), requestLog.PayloadBytes, boolToInt(requestLog.PayloadCaptured),
+				requestLogDataSourceProxy, buildRequestLogDedupCore(requestLog.Platform, requestLog.InputTokens, requestLog.OutputTokens, requestLog.CacheReadTokens),
 			)
 		}()
 
@@ -6456,7 +7690,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 						lastProvider = provider.Name
 						continue
 					}
-					requestLog.ReasoningEffort = extractRequestLogReasoningEffort(currentBodyBytes, requestLog.RequestedModel)
+					applyGeminiRequestLogReasoning(requestLog, bodyBytes, currentBodyBytes, provider.RequestBodyOverrides)
 
 					for retryCount := 0; retryCount < maxRetryPerProvider; retryCount++ {
 						totalAttempts++
@@ -6472,7 +7706,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 						if sessionAttemptID < 0 {
 							continue
 						}
-						ok, err, responseWritten := prs.forwardGeminiRequest(c, &provider, endpoint, currentBodyBytes, isStream, requestLog, providerConcurrencyLimitEnabled)
+						ok, err, responseWritten := prs.forwardGeminiRequest(c, &provider, endpoint, bodyBytes, currentBodyBytes, isStream, requestLog, providerConcurrencyLimitEnabled)
 						prs.finishSessionProviderRequest("gemini", sessionHash)
 						if ok {
 							prs.confirmSessionProviderBinding("gemini", sessionHash, sessionAttemptID)
@@ -6563,7 +7797,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 						lastProvider = provider.Name
 						continue
 					}
-					requestLog.ReasoningEffort = extractRequestLogReasoningEffort(currentBodyBytes, requestLog.RequestedModel)
+					applyGeminiRequestLogReasoning(requestLog, bodyBytes, currentBodyBytes, provider.RequestBodyOverrides)
 
 					// 同 Provider 内重试循环
 					for retryCount := 0; retryCount < maxRetryPerProvider; retryCount++ {
@@ -6578,7 +7812,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 						fmt.Printf("[Gemini] [拉黑模式] Provider: %s (Level %d) | 重试 %d/%d\n",
 							provider.Name, level, retryCount+1, maxRetryPerProvider)
 
-						ok, err, responseWritten := prs.forwardGeminiRequest(c, &provider, endpoint, currentBodyBytes, isStream, requestLog, providerConcurrencyLimitEnabled)
+						ok, err, responseWritten := prs.forwardGeminiRequest(c, &provider, endpoint, bodyBytes, currentBodyBytes, isStream, requestLog, providerConcurrencyLimitEnabled)
 						if ok {
 							fmt.Printf("[Gemini] ✓ 成功: %s | 重试 %d 次\n", provider.Name, retryCount+1)
 							_ = prs.blacklistService.RecordSuccessByID("gemini", providerRefFromGeminiProvider(provider), provider.Name)
@@ -6686,7 +7920,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 					lastError = err
 					continue
 				}
-				requestLog.ReasoningEffort = extractRequestLogReasoningEffort(currentBodyBytes, requestLog.RequestedModel)
+				applyGeminiRequestLogReasoning(requestLog, bodyBytes, currentBodyBytes, provider.RequestBodyOverrides)
 				sessionAttemptID = prs.beginSessionProviderRequest(
 					"gemini",
 					sessionHash,
@@ -6701,7 +7935,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 				if sessionAttemptID < 0 {
 					continue
 				}
-				ok, err, responseWritten := prs.forwardGeminiRequest(c, &provider, endpoint, currentBodyBytes, isStream, requestLog, providerConcurrencyLimitEnabled)
+				ok, err, responseWritten := prs.forwardGeminiRequest(c, &provider, endpoint, bodyBytes, currentBodyBytes, isStream, requestLog, providerConcurrencyLimitEnabled)
 				prs.finishSessionProviderRequest("gemini", sessionHash)
 				if ok {
 					prs.confirmSessionProviderBinding("gemini", sessionHash, sessionAttemptID)
@@ -6772,9 +8006,9 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 					lastError = err
 					continue
 				}
-				requestLog.ReasoningEffort = extractRequestLogReasoningEffort(currentBodyBytes, requestLog.RequestedModel)
+				applyGeminiRequestLogReasoning(requestLog, bodyBytes, currentBodyBytes, provider.RequestBodyOverrides)
 
-				ok, err, responseWritten := prs.forwardGeminiRequest(c, &provider, endpoint, currentBodyBytes, isStream, requestLog, providerConcurrencyLimitEnabled)
+				ok, err, responseWritten := prs.forwardGeminiRequest(c, &provider, endpoint, bodyBytes, currentBodyBytes, isStream, requestLog, providerConcurrencyLimitEnabled)
 				if ok {
 					_ = prs.blacklistService.RecordSuccessByID("gemini", providerRefFromGeminiProvider(provider), provider.Name)
 					// 记录最后使用的供应商
@@ -6862,6 +8096,7 @@ func (prs *ProviderRelayService) forwardGeminiRequest(
 	c *gin.Context,
 	provider *GeminiProvider,
 	endpoint string,
+	originalBodyBytes []byte,
 	bodyBytes []byte,
 	isStream bool,
 	requestLog *ReqeustLog,
@@ -6877,10 +8112,24 @@ func (prs *ProviderRelayService) forwardGeminiRequest(
 	} else if strings.TrimSpace(concurrencyModel) == "" {
 		concurrencyModel = provider.Model
 	}
-	releaseProviderSlot, acquiredProviderSlot := prs.acquireProviderConcurrencySlot("gemini", providerRefFromGeminiProvider(*provider), geminiProviderConcurrencyLimit(*provider), providerConcurrencyLimitEnabled, providerConcurrencyRequestMeta{
+	reasoning := providerRequestReasoningMetadata{
+		Effort: requestLog.ReasoningEffort,
+		Source: requestLog.ReasoningEffortSource,
+	}
+	parameters := buildProviderRequestParameters(
+		originalBodyBytes,
+		bodyBytes,
+		requestLog.RequestedModel,
+		reasoning,
+		requestBodyOverridesMaxOutput(originalBodyBytes, bodyBytes, provider.RequestBodyOverrides, providerRequestProtocolGemini),
+		providerRequestProtocolGemini,
+		providerRequestProtocolGemini,
+	)
+	_, releaseProviderSlot, acquiredProviderSlot := prs.acquireProviderConcurrencySlot("gemini", providerRefFromGeminiProvider(*provider), geminiProviderConcurrencyLimit(*provider), providerConcurrencyLimitEnabled, providerConcurrencyRequestMeta{
 		ProviderName: provider.Name,
 		UserAgent:    requestLog.UserAgent,
 		Model:        concurrencyModel,
+		Parameters:   parameters,
 		Endpoint:     endpoint,
 		IsStream:     isStream,
 	})
@@ -7070,24 +8319,17 @@ func (prs *ProviderRelayService) customCliProxyHandler() gin.HandlerFunc {
 				continue
 			}
 
-			plan, err := prs.buildProviderRequestPlan(provider, bodyBytes, endpoint, requestedModel)
-			if err != nil {
-				fmt.Printf("[CustomCLI][WARN] Provider %s 请求体预处理失败，已自动跳过: %v\n", provider.Name, err)
-				skippedCount++
-				continue
-			}
-
-			if !provider.IsResolvedModelSupported(requestedModel, plan.EffectiveModel) {
+			effectiveModel := resolveProviderModelWithoutBodyCopy(provider, requestedModel)
+			if !provider.IsResolvedModelSupported(requestedModel, effectiveModel) {
 				fmt.Printf("[CustomCLI][INFO] Provider %s 不支持最终模型 %s（原始请求模型: %s），已跳过\n",
 					provider.Name,
-					displayModelForLog(plan.EffectiveModel),
+					displayModelForLog(effectiveModel),
 					displayModelForLog(requestedModel),
 				)
 				skippedCount++
 				continue
 			}
 
-			requestPlans[providerRefFromProvider(provider)] = plan
 			active = append(active, provider)
 		}
 
@@ -7715,6 +8957,15 @@ func (prs *ProviderRelayService) forwardModelsRequest(
 	for key, values := range c.Request.Header {
 		for _, value := range values {
 			req.Header.Add(key, value)
+		}
+	}
+	if kind == "claude" {
+		req.Header.Del("Authorization")
+		req.Header.Del("x-api-key")
+		req.Header.Del("x-goog-api-key")
+		normalizedAuthType := strings.ToLower(strings.TrimSpace(selectedProvider.ConnectivityAuthType))
+		if normalizedAuthType != "" && normalizedAuthType != "bearer" && normalizedAuthType != "x-api-key" && normalizedAuthType != "custom" {
+			req.Header.Del(strings.TrimSpace(selectedProvider.ConnectivityAuthType))
 		}
 	}
 

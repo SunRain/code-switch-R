@@ -13,6 +13,10 @@ export type CacheCreateTokenSplit = {
 
 export type CacheCreateTier = '5m' | '1h'
 
+export const isSessionRequestLog = (item: Pick<RequestLog, 'data_source'>) => (
+  item.data_source != null && item.data_source !== '' && item.data_source !== 'proxy'
+)
+
 export type CacheCreatePriceRate = {
   tier?: CacheCreateTier
   perToken: number
@@ -98,9 +102,26 @@ export type LogsInfoTooltipLabels = {
   recordedCostLabel: string
   requestedModelLabel: string
   responseModelLabel: string
+  reasoningEffortLabel: string
+  reasoningEffortSourceLabel: string
   userAgentLabel: string
   pricingUnavailableValue: string
   priceSourceLabels: Record<LogPriceSource, string>
+  reasoningEffortSourceLabels: Record<string, string>
+}
+
+export type StreamDiagnosticTooltipLabels = {
+  title: string
+  statusLabel: string
+  lastEventLabel: string
+  compactionLabel: string
+  protocolLabel: string
+  bytesLabel: string
+  missingValue: string
+  compactionRequested: string
+  compactionObserved: string
+  compactionNotObserved: string
+  errorKindLabels: Record<string, string>
 }
 
 export type LogsTableTextFormatters = {
@@ -111,6 +132,8 @@ export type LogsTableTextFormatters = {
   formatReasoningEffort: (item: RequestLog) => string
   formatReasoningEffortTone: (value?: string) => string
   formatVerifyInfoAriaLabel: (item: RequestLog) => string
+  hasStreamDiagnosticData: (item: RequestLog) => boolean
+  formatStreamDiagnosticAriaLabel: (item: RequestLog) => string
   formatCostAriaLabel: (item: RequestLog) => string
 }
 
@@ -289,6 +312,11 @@ export const resolveReasoningEffortTone = (value?: string) => {
   if (normalized === 'max') return 'max'
   return 'unknown'
 }
+
+export const formatReasoningEffortSource = (
+  source: string | undefined,
+  labels: LogsInfoTooltipLabels,
+) => labels.reasoningEffortSourceLabels[String(source ?? '').trim()] || labels.tooltipValueMissing
 
 export const httpCodeClass = (code: number) => {
   if (code >= 500) return 'http-server-error'
@@ -840,6 +868,8 @@ export const buildLogsInfoTooltipLabels = (translate: LogsTranslate): LogsInfoTo
   recordedCostLabel: translate('components.logs.table.tooltipLabels.recordedCost'),
   requestedModelLabel: translate('components.logs.table.tooltipLabels.requestedModel'),
   responseModelLabel: translate('components.logs.table.tooltipLabels.responseModel'),
+  reasoningEffortLabel: translate('components.logs.table.tooltipLabels.reasoningEffort'),
+  reasoningEffortSourceLabel: translate('components.logs.table.tooltipLabels.reasoningEffortSource'),
   userAgentLabel: translate('components.logs.table.tooltipLabels.userAgent'),
   pricingUnavailableValue: translate('components.logs.table.tooltipValues.pricingUnavailable'),
   priceSourceLabels: {
@@ -847,7 +877,50 @@ export const buildLogsInfoTooltipLabels = (translate: LogsTranslate): LogsInfoTo
     builtin: translate('components.logs.table.priceSourceValues.builtin'),
     none: translate('components.logs.table.priceSourceValues.none'),
   },
+  reasoningEffortSourceLabels: {
+    request: translate('components.logs.table.reasoningEffortSourceValues.request'),
+    request_body_override: translate('components.logs.table.reasoningEffortSourceValues.requestBodyOverride'),
+    model_mapping: translate('components.logs.table.reasoningEffortSourceValues.modelMapping'),
+  },
 })
+
+export const buildStreamDiagnosticTooltipLabels = (translate: LogsTranslate): StreamDiagnosticTooltipLabels => ({
+  title: translate('components.logs.table.streamDiagnostics.title'),
+  statusLabel: translate('components.logs.table.streamDiagnostics.status'),
+  lastEventLabel: translate('components.logs.table.streamDiagnostics.lastEvent'),
+  compactionLabel: translate('components.logs.table.streamDiagnostics.compaction'),
+  protocolLabel: translate('components.logs.table.streamDiagnostics.protocol'),
+  bytesLabel: translate('components.logs.table.streamDiagnostics.bytes'),
+  missingValue: translate('components.logs.table.tooltipValues.missing'),
+  compactionRequested: translate('components.logs.table.streamDiagnostics.requested'),
+  compactionObserved: translate('components.logs.table.streamDiagnostics.observed'),
+  compactionNotObserved: translate('components.logs.table.streamDiagnostics.notObserved'),
+  errorKindLabels: {
+    empty_stream: translate('components.logs.table.streamDiagnostics.errorKinds.emptyStream'),
+    missing_terminal: translate('components.logs.table.streamDiagnostics.errorKinds.missingTerminal'),
+    unexpected_eof: translate('components.logs.table.streamDiagnostics.errorKinds.unexpectedEof'),
+    connection_reset: translate('components.logs.table.streamDiagnostics.errorKinds.connectionReset'),
+    timeout: translate('components.logs.table.streamDiagnostics.errorKinds.timeout'),
+    client_abort: translate('components.logs.table.streamDiagnostics.errorKinds.clientAbort'),
+    terminal_failure: translate('components.logs.table.streamDiagnostics.errorKinds.terminalFailure'),
+    upstream_read: translate('components.logs.table.streamDiagnostics.errorKinds.upstreamRead'),
+    downstream_write: translate('components.logs.table.streamDiagnostics.errorKinds.downstreamWrite'),
+    stream_error: translate('components.logs.table.streamDiagnostics.errorKinds.streamError'),
+  },
+})
+
+export const hasStreamDiagnosticData = (item: RequestLog): boolean => {
+  if (!item.is_stream) return false
+  return Boolean(
+    String(item.stream_last_event ?? '').trim()
+    || String(item.stream_terminal_event ?? '').trim()
+    || String(item.stream_error_kind ?? '').trim()
+    || item.stream_compaction_requested
+    || item.stream_compaction_observed
+    || safeNumber(item.stream_bytes) > 0
+    || String(item.upstream_protocol ?? '').trim(),
+  )
+}
 
 export const buildLogsTableTextFormatters = (translate: LogsTranslate): LogsTableTextFormatters => ({
   formatStream: (value?: boolean | number) => formatStream(
@@ -866,6 +939,9 @@ export const buildLogsTableTextFormatters = (translate: LogsTranslate): LogsTabl
   formatReasoningEffortTone: (value?: string) => resolveReasoningEffortTone(value),
   formatVerifyInfoAriaLabel: (item: RequestLog) =>
     `${translate('components.logs.table.verify')}: ${translate(`components.logs.table.verifyValues.${resolveModelVerifyStatus(item)}`)}`,
+  hasStreamDiagnosticData,
+  formatStreamDiagnosticAriaLabel: (item: RequestLog) =>
+    `${translate('components.logs.table.streamDiagnostics.title')}: ${item.http_code}`,
   formatCostAriaLabel: (item: RequestLog) =>
     `${translate('components.logs.table.cost')}: ${formatCurrency(item.total_cost)}`,
 })
@@ -901,12 +977,16 @@ export const buildModelInfoTooltipDetailData = ({
   currentModel,
   costDetail,
   recordedCost,
+  reasoningEffort,
+  reasoningEffortSource,
 }: {
   source: LogPriceSource
   matchedModel: string
   currentModel: string
   costDetail: CostTooltipDetail
   recordedCost: number
+  reasoningEffort?: string
+  reasoningEffortSource?: string
 }, labels: LogsInfoTooltipLabels): LogInfoTooltipDetail => {
   const rows: LogInfoTooltipRow[] = [
     {
@@ -916,6 +996,23 @@ export const buildModelInfoTooltipDetailData = ({
       tone: resolveLogInfoTooltipSourceTone(source),
     },
   ]
+
+  const normalizedReasoningEffort = normalizeReasoningEffortDisplay(reasoningEffort)
+  if (normalizedReasoningEffort) {
+    rows.push(
+      {
+        key: 'reasoning-effort',
+        label: labels.reasoningEffortLabel,
+        value: normalizedReasoningEffort,
+      },
+      {
+        key: 'reasoning-effort-source',
+        label: labels.reasoningEffortSourceLabel,
+        value: formatReasoningEffortSource(reasoningEffortSource, labels),
+        tone: reasoningEffortSource ? undefined : 'muted',
+      },
+    )
+  }
 
   if (matchedModel && normalizeModelName(matchedModel) !== normalizeModelName(currentModel)) {
     rows.push({
@@ -1005,6 +1102,58 @@ export const buildVerifyInfoTooltipDetailData = ({
         label: labels.userAgentLabel,
         value: ua.value,
         tone: ua.tone,
+      },
+    ],
+  }
+}
+
+export const buildStreamDiagnosticTooltipDetailData = (
+  item: RequestLog,
+  labels: StreamDiagnosticTooltipLabels,
+): LogInfoTooltipDetail | null => {
+  if (!hasStreamDiagnosticData(item)) return null
+
+  const errorKind = String(item.stream_error_kind ?? '').trim()
+  const terminalEvent = String(item.stream_terminal_event ?? '').trim()
+  const lastEvent = String(item.stream_last_event ?? '').trim()
+  const protocol = String(item.upstream_protocol ?? '').trim()
+  const streamBytes = Math.max(0, Math.round(safeNumber(item.stream_bytes)))
+  const compactionRequested = Boolean(item.stream_compaction_requested)
+  const compactionObserved = Boolean(item.stream_compaction_observed)
+  const compactionStatus = compactionRequested
+    ? `${labels.compactionRequested} · ${compactionObserved ? labels.compactionObserved : labels.compactionNotObserved}`
+    : compactionObserved
+      ? labels.compactionObserved
+      : labels.missingValue
+
+  return {
+    title: labels.title,
+    variant: 'stream',
+    rows: [
+      {
+        key: 'stream-status',
+        label: labels.statusLabel,
+        value: errorKind ? (labels.errorKindLabels[errorKind] ?? errorKind) : (terminalEvent || labels.missingValue),
+      },
+      {
+        key: 'stream-last-event',
+        label: labels.lastEventLabel,
+        value: lastEvent || labels.missingValue,
+      },
+      {
+        key: 'stream-compaction',
+        label: labels.compactionLabel,
+        value: compactionStatus,
+      },
+      {
+        key: 'stream-protocol',
+        label: labels.protocolLabel,
+        value: protocol || labels.missingValue,
+      },
+      {
+        key: 'stream-bytes',
+        label: labels.bytesLabel,
+        value: streamBytes.toLocaleString(),
       },
     ],
   }
@@ -1552,6 +1701,11 @@ export const formatCurrency = (value?: number) => {
     return `$${value.toFixed(3)}`
   }
   return `$${value.toFixed(4)}`
+}
+
+export const formatPreciseCurrency = (value?: number) => {
+  const normalized = Number(value ?? 0)
+  return `$${(Number.isFinite(normalized) ? normalized : 0).toFixed(6)}`
 }
 
 export const formatCurrencyParts = (value?: number) => {

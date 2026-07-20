@@ -3,6 +3,33 @@
     <div class="logs-controls-orb logs-controls-orb--primary" aria-hidden="true"></div>
     <div class="logs-controls-orb logs-controls-orb--secondary" aria-hidden="true"></div>
 
+    <div class="logs-source-toolbar">
+      <div class="logs-source-switch" role="group" :aria-label="t('components.logs.source.label')">
+        <button
+          v-for="option in sourceOptions"
+          :key="option.value"
+          type="button"
+          class="logs-source-switch__item"
+          :class="{ 'is-active': sourceMode === option.value }"
+          :aria-pressed="sourceMode === option.value"
+          :disabled="loading || sessionSyncing"
+          @click="emit('update:source-mode', option.value)"
+        >
+          {{ option.label }}
+        </button>
+      </div>
+      <BaseButton
+        v-if="showWSLScan"
+        variant="outline"
+        size="sm"
+        type="button"
+        :disabled="sessionSyncing"
+        @click="emit('scan-wsl')"
+      >
+        {{ sessionSyncing ? t('components.logs.source.scanning') : t('components.logs.source.scanWsl') }}
+      </BaseButton>
+    </div>
+
     <form class="logs-filter-form" @submit.prevent="emit('submit')">
       <div class="logs-filter-primary">
         <div class="logs-filter-field logs-filter-field--platform">
@@ -188,6 +215,63 @@
                     {{ t('components.logs.filters.providerNoResults') }}
                   </div>
                 </div>
+              </div>
+            </Transition>
+          </div>
+        </div>
+
+        <div class="logs-filter-field logs-filter-field--model">
+          <span class="logs-filter-label">
+            <svg class="logs-filter-label-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="m12 4 7 4-7 4-7-4 7-4Zm-7 8 7 4 7-4M5 16l7 4 7-4"
+                fill="none"
+                stroke="currentColor"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="1.6"
+              />
+            </svg>
+            <span>{{ t('components.logs.filters.model') }}</span>
+          </span>
+
+          <div class="logs-select" :class="{ 'is-open': activeSelect === 'model' }">
+            <button
+              type="button"
+              class="logs-select-button"
+              :class="{ 'is-open': activeSelect === 'model' }"
+              :aria-expanded="activeSelect === 'model'"
+              :aria-label="t('components.logs.filters.model')"
+              @click="toggleSelect('model')"
+            >
+              <span class="logs-select-value" :title="modelLabel">{{ modelLabel }}</span>
+              <svg class="logs-select-chevron" viewBox="0 0 20 20" aria-hidden="true">
+                <path
+                  d="M6 8.5 10 12.5 14 8.5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="1.6"
+                />
+              </svg>
+            </button>
+
+            <Transition name="logs-select-pop">
+              <div v-if="activeSelect === 'model'" class="logs-select-options logs-select-options--model" role="listbox">
+                <button
+                  v-for="option in modelSelectOptions"
+                  :key="option.value || option.label"
+                  type="button"
+                  class="logs-select-option"
+                  :class="{ 'is-selected': modelValue === option.value }"
+                  :aria-selected="modelValue === option.value"
+                  :title="option.label"
+                  @click="selectDropdownOption('model', option.value)"
+                >
+                  <span class="logs-select-option-label">{{ option.label }}</span>
+                  <span v-if="modelValue === option.value" class="logs-select-option-indicator"></span>
+                </button>
               </div>
             </Transition>
           </div>
@@ -444,6 +528,7 @@ import { VueDatePicker, type MonthModel } from '@vuepic/vue-datepicker'
 import { enUS, zhCN } from 'date-fns/locale'
 import { useI18n } from 'vue-i18n'
 import BaseButton from '../../common/BaseButton.vue'
+import type { LogDataSourceMode } from '../../../services/logs'
 import type { LogDateFilterType, LogProviderOption, LogsFiltersState } from '../types'
 import { scoreStringOption } from '../../../utils/fuzzyOptionSearch'
 import { getLogsYearPickerRange } from '../utils'
@@ -457,11 +542,12 @@ type ProviderFilterOption = FilterOption<string> & {
   providerName?: string
 }
 
-type SelectName = 'platform' | 'provider' | 'dateType'
+type SelectName = 'platform' | 'provider' | 'model' | 'dateType'
 
 const props = defineProps<{
   filters: LogsFiltersState
   providerOptions: LogProviderOption[]
+  modelOptions: string[]
   loading: boolean
   isFilterValid: boolean
   hasPendingChanges?: boolean
@@ -471,17 +557,23 @@ const props = defineProps<{
   rangePickerValue: Date[] | null
   isDarkTheme: boolean
   summaryScopeHint?: string
+  sourceMode: LogDataSourceMode
+  sessionSyncing?: boolean
+  showWSLScan?: boolean
 }>()
 
 const emit = defineEmits<{
   (event: 'submit'): void
   (event: 'update:platform', value: LogsFiltersState['platform']): void
   (event: 'update:provider', value: string): void
+  (event: 'update:model', value: string): void
   (event: 'update:date-type', value: LogDateFilterType): void
   (event: 'update:year-picker-value', value: number | null): void
   (event: 'update:month-picker-value', value: MonthModel | null): void
   (event: 'update:day-picker-value', value: Date | null): void
   (event: 'update:range-picker-value', value: Date[] | null): void
+  (event: 'update:source-mode', value: LogDataSourceMode): void
+  (event: 'scan-wsl'): void
 }>()
 
 const { t, locale } = useI18n()
@@ -508,6 +600,11 @@ const datePickerInputAttrs = {
 
 const yearPickerRange = computed<[number, number]>(() => getLogsYearPickerRange())
 const rangePickerConfig = { partialRange: false } as const
+const sourceOptions = computed<Array<{ value: LogDataSourceMode; label: string }>>(() => [
+  { value: 'proxy', label: t('components.logs.source.proxy') },
+  { value: 'session', label: t('components.logs.source.session') },
+  { value: 'all', label: t('components.logs.source.all') },
+])
 
 const platformOptions = computed<Array<FilterOption<LogsFiltersState['platform']>>>(() => [
   { value: '', label: t('components.logs.filters.allPlatforms') },
@@ -528,6 +625,11 @@ const providerSelectOptions = computed<ProviderFilterOption[]>(() => [
     label: provider.label,
     providerName: provider.providerName,
   })),
+])
+
+const modelSelectOptions = computed<Array<FilterOption<string>>>(() => [
+  { value: '', label: t('components.logs.filters.allModels') },
+  ...props.modelOptions.map((model) => ({ value: model, label: model })),
 ])
 
 const filteredProviderSearchOptions = computed<ProviderFilterOption[]>(() => {
@@ -581,6 +683,11 @@ const providerValue = computed<string>({
   set: (value) => emit('update:provider', value),
 })
 
+const modelValue = computed<string>({
+  get: () => props.filters.model,
+  set: (value) => emit('update:model', value),
+})
+
 const dateTypeValue = computed<LogDateFilterType>({
   get: () => props.filters.dateType,
   set: (value) => emit('update:date-type', value),
@@ -598,6 +705,10 @@ const platformLabel = computed(() =>
 
 const providerLabel = computed(() =>
   resolveOptionLabel(providerSelectOptions.value, providerValue.value, providerValue.value),
+)
+
+const modelLabel = computed(() =>
+  resolveOptionLabel(modelSelectOptions.value, modelValue.value, modelValue.value),
 )
 
 const dateTypeLabel = computed(() =>
@@ -738,6 +849,8 @@ const selectDropdownOption = (name: SelectName, value: string) => {
   } else if (name === 'provider') {
     providerSearchQuery.value = ''
     emit('update:provider', value)
+  } else if (name === 'model') {
+    emit('update:model', value)
   } else {
     emit('update:date-type', value as LogDateFilterType)
   }
@@ -920,9 +1033,62 @@ html.dark .logs-controls::before {
   gap: 18px;
 }
 
+.logs-source-toolbar {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.logs-source-switch {
+  display: inline-grid;
+  grid-template-columns: repeat(3, minmax(72px, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--mac-divider);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--mac-surface-strong) 88%, transparent);
+}
+
+.logs-source-switch__item {
+  min-height: 32px;
+  border: 0;
+  border-radius: 6px;
+  padding: 0 14px;
+  background: transparent;
+  color: var(--mac-text-secondary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.logs-source-switch__item:hover:not(:disabled) {
+  color: var(--mac-text);
+  background: color-mix(in srgb, var(--mac-surface) 82%, transparent);
+}
+
+.logs-source-switch__item.is-active {
+  color: var(--mac-text);
+  background: var(--mac-surface);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+}
+
+.logs-source-switch__item:focus-visible {
+  outline: 2px solid rgba(59, 130, 246, 0.58);
+  outline-offset: 1px;
+}
+
+.logs-source-switch__item:disabled {
+  cursor: wait;
+  opacity: 0.58;
+}
+
 .logs-filter-primary {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr)) var(--logs-filter-action-width);
+  grid-template-columns: repeat(4, minmax(0, 1fr)) var(--logs-filter-action-width);
   gap: 18px;
   align-items: end;
 }
@@ -952,6 +1118,10 @@ html.dark .logs-controls::before {
 
 .logs-filter-field--provider {
   --logs-filter-accent: 168 85 247;
+}
+
+.logs-filter-field--model {
+  --logs-filter-accent: 59 130 246;
 }
 
 .logs-filter-field--date-type,
@@ -1543,6 +1713,11 @@ html.dark .logs-filter-date-picker-menu {
   transform: translateX(var(--logs-provider-popup-shift, 0px)) translateY(-6px);
 }
 
+.logs-select-options--model {
+  max-height: 280px;
+  overflow-y: auto;
+}
+
 @media (max-width: 1080px) {
   .logs-filter-primary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1572,6 +1747,15 @@ html.dark .logs-filter-date-picker-menu {
   .logs-filter-secondary,
   .logs-filter-secondary.is-range {
     grid-template-columns: 1fr;
+  }
+
+  .logs-source-toolbar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .logs-source-switch {
+    width: 100%;
   }
 
   .logs-select-options {
