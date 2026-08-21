@@ -20,7 +20,7 @@ tasks:
   package:
     summary: Packages a production build of the application
     cmds:
-      - task: "{{OS}}:package"
+      - '{{if eq OS "linux"}}bash scripts/package-linux.sh{{else}}wails3 task {{OS}}:package{{end}}'
 
   run:
     summary: Runs the application
@@ -31,4 +31,3 @@ tasks:
     summary: Runs the application in development mode
     cmds:
       - wails3 dev -config ./build/config.yml -port {{.VITE_PORT}}
-
