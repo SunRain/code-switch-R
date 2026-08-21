@@ -1427,6 +1427,10 @@ func newClaudeRoutingTestRouter(t *testing.T, providers []Provider) (*gin.Engine
 }
 
 func sendClaudeRoutingTestRequest(t *testing.T, router http.Handler, model string, sessionID string) {
+	sendClaudeRoutingTestRequestWithHeaders(t, router, model, sessionID, nil)
+}
+
+func sendClaudeRoutingTestRequestWithHeaders(t *testing.T, router http.Handler, model string, sessionID string, headers map[string]string) {
 	t.Helper()
 	metadata := ""
 	if sessionID != "" {
@@ -1435,10 +1439,80 @@ func sendClaudeRoutingTestRequest(t *testing.T, router http.Handler, model strin
 	body := fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]%s}`, model, metadata)
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("Claude 测试请求状态码=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestClaudeSubagentFollowsOfficialSessionHeadersWhenMetadataChanges(t *testing.T) {
+	useIsolatedHomeDir(t)
+	gin.SetMode(gin.TestMode)
+	disableBlacklistForTest(t)
+
+	var callsMu sync.Mutex
+	calls := make([]string, 0, 3)
+	newUpstream := func(name string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			callsMu.Lock()
+			calls = append(calls, name+":"+gjson.GetBytes(body, "model").String())
+			callsMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"msg_test","type":"message","role":"assistant","model":"vendor-model","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
+		}))
+	}
+	aUpstream := newUpstream("A")
+	bUpstream := newUpstream("B")
+	defer aUpstream.Close()
+	defer bUpstream.Close()
+
+	providers := []Provider{
+		{
+			ID:                     1,
+			Name:                   "A",
+			APIURL:                 aUpstream.URL,
+			APIKey:                 "a-key",
+			Enabled:                true,
+			Level:                  1,
+			ModelMapping:           map[string]string{claudeManagedSubagentModel: "a-subagent"},
+			ModelMappingMissPolicy: ModelMappingMissPolicyBlock,
+		},
+		{
+			ID:      2,
+			Name:    "B",
+			APIURL:  bUpstream.URL,
+			APIKey:  "b-key",
+			Enabled: true,
+			Level:   5,
+			ModelMapping: map[string]string{
+				"claude-main-test":         "b-main",
+				"claude-child-test":        "b-child",
+				claudeManagedSubagentModel: "b-subagent",
+			},
+			ModelMappingMissPolicy: ModelMappingMissPolicyBlock,
+		},
+	}
+	router, _, _ := newClaudeRoutingTestRouter(t, providers)
+	headers := map[string]string{
+		"x-claude-code-session-id": "sess-header-001",
+	}
+	sendClaudeRoutingTestRequestWithHeaders(t, router, "claude-main-test", "metadata-main", headers)
+	headers["x-claude-code-agent-id"] = "agent-a"
+	sendClaudeRoutingTestRequestWithHeaders(t, router, claudeManagedSubagentModel, "metadata-child", headers)
+	headers["x-claude-code-agent-id"] = "agent-b"
+	sendClaudeRoutingTestRequestWithHeaders(t, router, "claude-child-test", "metadata-child-2", headers)
+
+	callsMu.Lock()
+	got := append([]string(nil), calls...)
+	callsMu.Unlock()
+	want := []string{"B:b-main", "B:b-subagent", "B:b-child"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Claude Header 子代理供应商调用=%v，期望=%v", got, want)
 	}
 }
 
@@ -1922,6 +1996,11 @@ func TestDeriveCodexThreadSessionHash(t *testing.T) {
 			body: `{"params":{"cwd":"/repo","archived":false}}`,
 			want: shortSHA256Hex("codex.cwd=/repo"),
 		},
+		{
+			name: "generic id does not override parent session",
+			body: `{"id":"request-a","parent_session_id":"session-parent"}`,
+			want: shortSHA256Hex("codex.session_id=session-parent"),
+		},
 	}
 
 	for _, tt := range tests {
@@ -1962,6 +2041,88 @@ func TestDeriveCodexSessionIdentityCanonicalizesBodyThreadRelation(t *testing.T)
 	}
 }
 
+func TestDeriveCodexSessionIdentitySupportsRootAndParentFields(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "root thread",
+			body: `{"root_thread_id":"thread-root"}`,
+			want: shortSHA256Hex("codex.thread_id=thread-root"),
+		},
+		{
+			name: "parent conversation",
+			body: `{"parent_conversation_id":"conversation-parent"}`,
+			want: shortSHA256Hex("codex.conversation_id=conversation-parent"),
+		},
+		{
+			name: "parent session",
+			body: `{"parent_session_id":"session-parent"}`,
+			want: shortSHA256Hex("codex.session_id=session-parent"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			identity := deriveRelaySessionIdentity("codex", []byte(tt.body))
+			if identity.IdentitySource != sessionIdentitySourceCodexExplicit || identity.NodeHash != tt.want {
+				t.Fatalf("Codex 显式会话归一错误: %#v", identity)
+			}
+			if identity.ParentHash != "" || identity.RootHash != identity.NodeHash || identity.Role != "root" {
+				t.Fatalf("Codex 仅父级或根级标识不应形成自引用: %#v", identity)
+			}
+		})
+	}
+}
+
+func TestDeriveCodexSessionIdentityUsesRootAsParentFallback(t *testing.T) {
+	identity := deriveRelaySessionIdentity("codex", []byte(`{"session_id":"session-child","root_session_id":"session-root"}`))
+	rootHash := shortSHA256Hex("codex.session_id=session-root")
+	if identity.NodeHash != shortSHA256Hex("codex.session_id=session-child") || identity.ParentHash != rootHash || identity.RootHash != rootHash || identity.Role != "child" {
+		t.Fatalf("Codex 显式根会话关系错误: %#v", identity)
+	}
+}
+
+func TestDeriveCodexSessionIdentitySupportsHeaderOnlyParentOrRoot(t *testing.T) {
+	parent := deriveRelaySessionIdentityWithHeaders("codex", []byte(`{"model":"gpt-5"}`), map[string]string{
+		"X-Codex-Turn-Metadata": `{"parent_thread_id":"thread-parent"}`,
+	})
+	if parent.IdentitySource != sessionIdentitySourceCodexExplicit || parent.NodeHash != shortSHA256Hex("codex.thread_id=thread-parent") || parent.Role != "root" {
+		t.Fatalf("Codex 仅父线程头归一错误: %#v", parent)
+	}
+
+	root := deriveRelaySessionIdentityWithHeaders("codex", []byte(`{"model":"gpt-5"}`), map[string]string{
+		"X-Codex-Turn-Metadata": `{"root_thread_id":"thread-root"}`,
+	})
+	if root.IdentitySource != sessionIdentitySourceCodexExplicit || root.NodeHash != shortSHA256Hex("codex.thread_id=thread-root") || root.RootHash != root.NodeHash {
+		t.Fatalf("Codex 仅根线程头归一错误: %#v", root)
+	}
+}
+
+func TestDeriveCodexSessionIdentityPreservesBodyParentWhenHeaderProvidesNode(t *testing.T) {
+	identity := deriveRelaySessionIdentityWithHeaders("codex", []byte(`{"parent_session_id":"session-parent"}`), map[string]string{
+		"X-Codex-Session-Id": "session-child",
+	})
+	if identity.NodeHash != shortSHA256Hex("codex.session_id=session-child") {
+		t.Fatalf("Codex 请求头节点归一错误: %#v", identity)
+	}
+	if identity.ParentHash != shortSHA256Hex("codex.session_id=session-parent") || identity.RootHash != identity.ParentHash || identity.Role != "child" {
+		t.Fatalf("Codex 请求体父关系丢失: %#v", identity)
+	}
+}
+
+func TestDeriveCodexSessionIdentityPreservesBodyRootWhenHeaderProvidesNode(t *testing.T) {
+	identity := deriveRelaySessionIdentityWithHeaders("codex", []byte(`{"root_session_id":"session-root"}`), map[string]string{
+		"X-Codex-Session-Id": "session-child",
+	})
+	rootHash := shortSHA256Hex("codex.session_id=session-root")
+	if identity.NodeHash != shortSHA256Hex("codex.session_id=session-child") || identity.ParentHash != rootHash || identity.RootHash != rootHash || identity.Role != "child" {
+		t.Fatalf("Codex 请求体根关系丢失: %#v", identity)
+	}
+}
+
 func TestDeriveCodexSessionIdentityFromClientMetadata(t *testing.T) {
 	body := []byte(`{"model":"gpt-5","client_metadata":{"thread_id":"thread-child","x-codex-parent-thread-id":"thread-root","x-codex-turn-metadata":"{\"session_id\":\"session-child\",\"thread_id\":\"thread-child\"}"}}`)
 	identity := deriveRelaySessionIdentityWithHeaders("codex", body, nil)
@@ -1970,6 +2131,66 @@ func TestDeriveCodexSessionIdentityFromClientMetadata(t *testing.T) {
 	}
 	if identity.ParentHash != shortSHA256Hex("codex.thread_id=thread-root") || identity.Role != "child" {
 		t.Fatalf("client_metadata 父子关系错误: %#v", identity)
+	}
+}
+
+func TestDeriveCodexSessionIdentityPrefersCursorConversation(t *testing.T) {
+	identity := deriveRelaySessionIdentityWithHeaders("codex", []byte(`{"metadata":{"cursorConversationId":"cursor-body","thread_id":"thread-body"}}`), map[string]string{
+		"X-Cursor-Conversation-Id": "cursor-header",
+	})
+	if identity.IdentitySource != sessionIdentitySourceCursorConversation {
+		t.Fatalf("Cursor 会话来源错误: %#v", identity)
+	}
+	if identity.NodeHash != shortSHA256Hex("codex.cursor_conversation_id=cursor-header") {
+		t.Fatalf("Cursor 会话 hash 错误: %#v", identity)
+	}
+
+	bodyIdentity := deriveRelaySessionIdentityWithHeaders("codex", []byte(`{"cursorConversationId":"cursor-body"}`), nil)
+	if bodyIdentity.IdentitySource != sessionIdentitySourceCursorConversation || bodyIdentity.NodeHash != shortSHA256Hex("codex.cursor_conversation_id=cursor-body") {
+		t.Fatalf("Cursor 顶层会话标识归一错误: %#v", bodyIdentity)
+	}
+}
+
+func TestDeriveCodexSessionIdentityUsesPromptCacheKeyOnlyForResponsesInput(t *testing.T) {
+	responses := deriveRelaySessionIdentity("codex", []byte(`{"model":"gpt-5.6-sol","input":[],"prompt_cache_key":"cache-a"}`))
+	if responses.IdentitySource != sessionIdentitySourcePromptCacheKey || responses.NodeHash != shortSHA256Hex("codex.prompt_cache_key=cache-a") {
+		t.Fatalf("Responses prompt_cache_key 来源错误: %#v", responses)
+	}
+	stringInput := deriveRelaySessionIdentity("codex", []byte(`{"model":"gpt-5.6-sol","input":"hello","prompt_cache_key":"cache-a"}`))
+	if stringInput.IdentitySource != sessionIdentitySourcePromptCacheKey || stringInput.NodeHash != responses.NodeHash {
+		t.Fatalf("字符串 input 的 Responses 请求来源错误: %#v", stringInput)
+	}
+
+	chat := deriveRelaySessionIdentity("codex", []byte(`{"model":"gpt-5.6-sol","messages":[],"prompt_cache_key":"cache-a"}`))
+	if chat.IdentitySource == sessionIdentitySourcePromptCacheKey || chat.NodeHash != "" {
+		t.Fatalf("非 Responses 请求不应使用 prompt_cache_key: %#v", chat)
+	}
+
+	explicit := deriveRelaySessionIdentity("codex", []byte(`{"input":[],"prompt_cache_key":"cache-a","root_thread_id":"thread-root"}`))
+	if explicit.IdentitySource != sessionIdentitySourceCodexExplicit || explicit.NodeHash != shortSHA256Hex("codex.thread_id=thread-root") {
+		t.Fatalf("Codex 显式线程应覆盖 prompt_cache_key: %#v", explicit)
+	}
+}
+
+func TestDecorateSessionConcurrencyMetaKeepsIdentitySourceWhenAffinityDisabled(t *testing.T) {
+	appSettings := &AppSettingsService{path: t.TempDir() + "/settings.json"}
+	relay := NewProviderRelayService(nil, nil, nil, nil, appSettings, nil, "")
+	meta := providerConcurrencyRequestMeta{}
+	relay.decorateSessionConcurrencyMeta("codex", []byte(`{"input":[],"prompt_cache_key":"cache-a"}`), nil, &meta)
+	if meta.SessionIdentitySource != sessionIdentitySourcePromptCacheKey {
+		t.Fatalf("关闭粘滞时仍应记录身份来源: %#v", meta)
+	}
+}
+
+func TestSessionIdentityUsesOriginalProviderRequestBody(t *testing.T) {
+	original := []byte(`{"input":[],"prompt_cache_key":"cache-a"}`)
+	modified := []byte(`{"input":[],"prompt_cache_key":"cache-b"}`)
+	plan := providerRequestPlan{OriginalBodyBytes: original, BodyBytes: modified}
+	if got := sessionIdentityBodyBytes(plan, modified); !bytes.Equal(got, original) {
+		t.Fatalf("会话身份应使用原始请求体: got=%s want=%s", got, original)
+	}
+	if got := sessionIdentityBodyBytes(providerRequestPlan{}, modified); !bytes.Equal(got, modified) {
+		t.Fatalf("缺少原始请求体时应回退当前请求体: got=%s want=%s", got, modified)
 	}
 }
 
@@ -1990,7 +2211,7 @@ func TestDecorateCodexConcurrencyMetaFromTurnMetadataHeader(t *testing.T) {
 	}
 	identity := deriveRelaySessionIdentityWithHeaders("codex", []byte(`{"model":"gpt-5"}`), headers)
 	relay.rememberSessionRelation("codex", identity)
-	attemptID := relay.beginSessionProviderRequest("codex", identity.NodeHash, "provider-a", "Provider A", "codex-tui/0.147.0", 5, 30, true, false)
+	attemptID := relay.beginSessionProviderRequest("codex", identity.NodeHash, "provider-a", "Provider A", "codex-tui/0.147.0", 5, 30, true, false, false)
 	relay.finishSessionProviderRequest("codex", identity.NodeHash)
 	relay.confirmSessionProviderBinding("codex", identity.NodeHash, attemptID)
 
@@ -2117,7 +2338,7 @@ func TestSessionAffinityStatusesIncludeUserAgent(t *testing.T) {
 	sessionHash := "session-user-agent"
 	userAgent := "claude-cli/2.1.84 (external, cli)"
 
-	attemptID := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", userAgent, 5, 5, true, false)
+	attemptID := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", userAgent, 5, 5, true, false, false)
 	if attemptID <= 0 {
 		t.Fatalf("应创建会话绑定 attempt，got %d", attemptID)
 	}
@@ -2161,6 +2382,165 @@ func TestRelaySessionIdentityCanonicalizesParentAndSubagentHashes(t *testing.T) 
 	anonymousSubagent := deriveRelaySessionIdentity("claude", []byte(`{"model":"code-switch-r-subagent","metadata":{"session_id":"root-session"}}`))
 	if anonymousSubagent.NodeHash == mainIdentity.NodeHash || anonymousSubagent.ParentHash != mainIdentity.NodeHash || anonymousSubagent.Role != "child" {
 		t.Fatalf("无独立 ID 的子代理应继承主会话: main=%#v subagent=%#v", mainIdentity, anonymousSubagent)
+	}
+}
+
+func TestClaudeHeaderSessionIdentityBuildsAgentTree(t *testing.T) {
+	headers := map[string]string{
+		"X-Claude-Code-Session-ID": "sess-header-tree",
+	}
+	root := deriveRelaySessionIdentityWithHeaders("claude", []byte(`{"model":"claude-main"}`), headers)
+	if root.NodeHash == "" || root.NodeHash != root.RootHash || root.Role != "root" || root.IdentitySource != sessionIdentitySourceClaudeHeaders {
+		t.Fatalf("Claude Header 主会话身份错误: %#v", root)
+	}
+
+	childHeaders := map[string]string{
+		"x-claude-code-session-id": "sess-header-tree",
+		"x-claude-code-agent-id":   "agent-a",
+	}
+	child := deriveRelaySessionIdentityWithHeaders("claude", []byte(`{"model":"code-switch-r-subagent","metadata":{"session_id":"different"}}`), childHeaders)
+	if child.NodeHash == root.NodeHash || child.ParentHash != root.NodeHash || child.RootHash != root.RootHash || child.Role != "child" {
+		t.Fatalf("Claude Header 一级子会话身份错误: root=%#v child=%#v", root, child)
+	}
+
+	nestedHeaders := map[string]string{
+		"x-claude-code-session-id":      "sess-header-tree",
+		"x-claude-code-agent-id":        "agent-b",
+		"x-claude-code-parent-agent-id": "agent-a",
+	}
+	nested := deriveRelaySessionIdentityWithHeaders("claude", []byte(`{"model":"code-switch-r-subagent"}`), nestedHeaders)
+	if nested.NodeHash == child.NodeHash || nested.ParentHash != child.NodeHash || nested.RootHash != root.RootHash || nested.Role != "child" {
+		t.Fatalf("Claude Header 嵌套子会话身份错误: root=%#v child=%#v nested=%#v", root, child, nested)
+	}
+}
+
+func TestClaudeSessionIdentityCanonicalizesLegacyMetadataAndHeaders(t *testing.T) {
+	relay := NewProviderRelayService(nil, nil, nil, nil, nil, nil, "")
+	mainBody := []byte(`{"model":"claude-main","metadata":{"user_id":"user_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_account_11111111-1111-1111-1111-111111111111_session_22222222-2222-2222-2222-222222222222"}}`)
+	main := deriveRelaySessionIdentity("claude", mainBody)
+	main = relay.canonicalizeClaudeSessionIdentity(mainBody, nil, main)
+
+	childHeaders := map[string]string{
+		"x-claude-code-session-id": "22222222-2222-2222-2222-222222222222",
+		"x-claude-code-agent-id":   "agent-header-child",
+	}
+	childBody := []byte(`{"model":"code-switch-r-subagent"}`)
+	child := deriveRelaySessionIdentityWithHeaders("claude", childBody, childHeaders)
+	child = relay.canonicalizeClaudeSessionIdentity(childBody, childHeaders, child)
+	if child.RootHash != main.RootHash || child.ParentHash != main.RootHash || child.NodeHash == main.NodeHash {
+		t.Fatalf("旧 metadata 与新 Header 应归一到同一根会话: main=%#v child=%#v", main, child)
+	}
+	relay.rememberSessionRelation("claude", main)
+	relay.rememberSessionRelation("claude", child)
+	relay.upsertConfirmedSessionBinding("claude", main.NodeHash, "provider-a", "Provider A", "", 5, 5)
+	relay.inheritSessionBinding("claude", child.NodeHash)
+	binding := relay.getSessionBindingSnapshot("claude", child.NodeHash)
+	if binding == nil || binding.ProviderID != "provider-a" || binding.RootHash != main.RootHash {
+		t.Fatalf("旧 metadata 主会话的 Sticky 绑定应被 Header 子会话继承: %#v", binding)
+	}
+}
+
+func TestClaudeSubagentFollowsOfficialHeadersAfterLegacyMainRequest(t *testing.T) {
+	useIsolatedHomeDir(t)
+	gin.SetMode(gin.TestMode)
+	disableBlacklistForTest(t)
+
+	var callsMu sync.Mutex
+	calls := make([]string, 0, 2)
+	newUpstream := func(name string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			callsMu.Lock()
+			calls = append(calls, name+":"+gjson.GetBytes(body, "model").String())
+			callsMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"msg_test","type":"message","role":"assistant","model":"vendor-model","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
+		}))
+	}
+	aUpstream := newUpstream("A")
+	bUpstream := newUpstream("B")
+	defer aUpstream.Close()
+	defer bUpstream.Close()
+
+	providers := []Provider{
+		{
+			ID:                     1,
+			Name:                   "A",
+			APIURL:                 aUpstream.URL,
+			APIKey:                 "a-key",
+			Enabled:                true,
+			Level:                  1,
+			ModelMapping:           map[string]string{claudeManagedSubagentModel: "a-subagent"},
+			ModelMappingMissPolicy: ModelMappingMissPolicyBlock,
+		},
+		{
+			ID:      2,
+			Name:    "B",
+			APIURL:  bUpstream.URL,
+			APIKey:  "b-key",
+			Enabled: true,
+			Level:   5,
+			ModelMapping: map[string]string{
+				"claude-main-test":         "b-main",
+				claudeManagedSubagentModel: "b-subagent",
+			},
+			ModelMappingMissPolicy: ModelMappingMissPolicyBlock,
+		},
+	}
+	router, _, _ := newClaudeRoutingTestRouter(t, providers)
+	mainBody := `{"model":"claude-main-test","max_tokens":16,"metadata":{"user_id":"user_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_account_11111111-1111-1111-1111-111111111111_session_22222222-2222-2222-2222-222222222222"},"messages":[{"role":"user","content":"hi"}]}`
+	mainReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(mainBody))
+	mainReq.Header.Set("Content-Type", "application/json")
+	mainResp := httptest.NewRecorder()
+	router.ServeHTTP(mainResp, mainReq)
+	if mainResp.Code != http.StatusOK {
+		t.Fatalf("旧 metadata 主请求状态码=%d body=%s", mainResp.Code, mainResp.Body.String())
+	}
+
+	childReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"code-switch-r-subagent","max_tokens":16,"messages":[{"role":"user","content":"inspect"}]}`))
+	childReq.Header.Set("Content-Type", "application/json")
+	childReq.Header.Set("x-claude-code-session-id", "22222222-2222-2222-2222-222222222222")
+	childReq.Header.Set("x-claude-code-agent-id", "agent-header-child")
+	childResp := httptest.NewRecorder()
+	router.ServeHTTP(childResp, childReq)
+	if childResp.Code != http.StatusOK {
+		t.Fatalf("新 Header 子请求状态码=%d body=%s", childResp.Code, childResp.Body.String())
+	}
+
+	callsMu.Lock()
+	got := append([]string(nil), calls...)
+	callsMu.Unlock()
+	want := []string{"B:b-main", "B:b-subagent"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("混合身份 Claude 供应商调用=%v，期望=%v", got, want)
+	}
+}
+
+func TestClaudeHeaderNestedSessionCanInheritRootBinding(t *testing.T) {
+	appSettings := &AppSettingsService{path: t.TempDir() + "/settings.json"}
+	settings, err := appSettings.GetAppSettings()
+	if err != nil {
+		t.Fatalf("读取应用设置失败: %v", err)
+	}
+	settings.SessionAffinityEnabled["claude"] = true
+	if _, err := appSettings.SaveAppSettings(settings); err != nil {
+		t.Fatalf("保存应用设置失败: %v", err)
+	}
+	relay := NewProviderRelayService(nil, nil, nil, nil, appSettings, nil, "")
+	rootHeaders := map[string]string{"x-claude-code-session-id": "sess-header-binding"}
+	root := deriveRelaySessionIdentityWithHeaders("claude", nil, rootHeaders)
+	nested := deriveRelaySessionIdentityWithHeaders("claude", nil, map[string]string{
+		"x-claude-code-session-id":      "sess-header-binding",
+		"x-claude-code-agent-id":        "agent-b",
+		"x-claude-code-parent-agent-id": "agent-a",
+	})
+	relay.rememberSessionRelation("claude", root)
+	relay.rememberSessionRelation("claude", nested)
+	relay.upsertConfirmedSessionBinding("claude", root.NodeHash, "provider-a", "Provider A", "", 5, 5)
+	relay.inheritSessionBinding("claude", nested.NodeHash)
+	binding := relay.getSessionBindingSnapshot("claude", nested.NodeHash)
+	if binding == nil || binding.ProviderID != "provider-a" || binding.ParentHash != nested.ParentHash || binding.RootHash != root.NodeHash {
+		t.Fatalf("Claude Header 嵌套子会话应继承根绑定: %#v", binding)
 	}
 }
 
@@ -2212,14 +2592,14 @@ func TestSessionAffinityConcurrentMigrationKeepsFallbackAvailable(t *testing.T) 
 	relay := NewProviderRelayService(nil, nil, nil, nil, nil, nil, "")
 	platform := "claude"
 	sessionHash := "session-concurrent-migration"
-	first := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false)
+	first := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false, false)
 	relay.confirmSessionProviderBinding(platform, sessionHash, first)
-	second := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, false, false)
+	second := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, false, false, false)
 	if second != 0 {
 		t.Fatalf("同 provider 并发请求应复用 binding，got %d", second)
 	}
 	original := relay.getSessionBindingSnapshot(platform, sessionHash)
-	fallback := relay.beginSessionProviderRequest(platform, sessionHash, "provider-b", "Provider B", "", 5, 5, false, false)
+	fallback := relay.beginSessionProviderRequest(platform, sessionHash, "provider-b", "Provider B", "", 5, 5, false, false, false)
 	if fallback <= 0 {
 		t.Fatalf("存在其他活跃请求时应允许后备 provider 迁移，got %d", fallback)
 	}
@@ -2240,7 +2620,7 @@ func TestSessionAffinityRevisionProtectsDescendantFailure(t *testing.T) {
 	relay.sessionAffinity[sessionAffinityStateKey(platform, rootHash)] = &providerSessionBinding{Platform: platform, SessionHash: rootHash, RootHash: rootHash, ProviderID: "provider-a", ProviderName: "Provider A", Confirmed: true, LastSeen: time.Now(), MaxSessions: 5, TTLMinutes: 5}
 	relay.sessionAffinity[sessionAffinityStateKey(platform, childHash)] = &providerSessionBinding{Platform: platform, SessionHash: childHash, ParentHash: rootHash, RootHash: rootHash, SessionRole: "child", ProviderID: "provider-a", ProviderName: "Provider A", Confirmed: true, LastSeen: time.Now(), MaxSessions: 5, TTLMinutes: 5}
 	original := relay.getSessionBindingSnapshot(platform, childHash)
-	attempt := relay.beginSessionProviderRequest(platform, childHash, "provider-b", "Provider B", "", 5, 5, false, false)
+	attempt := relay.beginSessionProviderRequest(platform, childHash, "provider-b", "Provider B", "", 5, 5, false, false, false)
 	if attempt <= 0 {
 		t.Fatalf("子会话应创建迁移 attempt，got %d", attempt)
 	}
@@ -2717,8 +3097,8 @@ func TestSessionAffinityConcurrentPendingFailuresReleaseBinding(t *testing.T) {
 	platform := "claude"
 	sessionHash := "session-a"
 
-	attemptA := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false)
-	attemptB := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false)
+	attemptA := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false, false)
+	attemptB := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false, false)
 	if attemptA == 0 || attemptB == 0 || attemptA != attemptB {
 		t.Fatalf("pending 并发应共享同一次临时绑定 attempt，got A=%d B=%d", attemptA, attemptB)
 	}
@@ -2741,8 +3121,8 @@ func TestSessionAffinityConcurrentPendingSuccessAndFailureKeepsConfirmedBinding(
 	platform := "claude"
 	sessionHash := "session-b"
 
-	attemptA := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false)
-	attemptB := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false)
+	attemptA := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false, false)
+	attemptB := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false, false)
 	relay.finishSessionProviderRequest(platform, sessionHash)
 	relay.confirmSessionProviderBinding(platform, sessionHash, attemptA)
 	relay.finishSessionProviderRequest(platform, sessionHash)
@@ -2759,14 +3139,14 @@ func TestSessionAffinityNewSessionFailoverRebindsToNextProvider(t *testing.T) {
 	platform := "claude"
 	sessionHash := "session-c"
 
-	attemptA := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false)
+	attemptA := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false, false)
 	if attemptA <= 0 {
 		t.Fatalf("新会话首次 provider 应创建 pending attempt，got %d", attemptA)
 	}
 	relay.finishSessionProviderRequest(platform, sessionHash)
 	relay.restoreOrReleaseSessionBinding(platform, sessionHash, nil, attemptA)
 
-	attemptB := relay.beginSessionProviderRequest(platform, sessionHash, "provider-b", "Provider B", "", 5, 5, true, false)
+	attemptB := relay.beginSessionProviderRequest(platform, sessionHash, "provider-b", "Provider B", "", 5, 5, true, false, false)
 	if attemptB <= 0 || attemptB == attemptA {
 		t.Fatalf("A 失败后应允许 B 创建新 attempt，got A=%d B=%d", attemptA, attemptB)
 	}
@@ -2783,12 +3163,12 @@ func TestSessionAffinityConfirmedSessionFailoverMigratesProvider(t *testing.T) {
 	platform := "claude"
 	sessionHash := "session-d"
 
-	attemptA := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false)
+	attemptA := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false, false)
 	relay.confirmSessionProviderBinding(platform, sessionHash, attemptA)
 	relay.finishSessionProviderRequest(platform, sessionHash)
 	original := relay.getSessionBindingSnapshot(platform, sessionHash)
 
-	attemptB := relay.beginSessionProviderRequest(platform, sessionHash, "provider-b", "Provider B", "", 5, 5, false, false)
+	attemptB := relay.beginSessionProviderRequest(platform, sessionHash, "provider-b", "Provider B", "", 5, 5, false, false, false)
 	if attemptB <= 0 {
 		t.Fatalf("老会话 A 失败后应允许创建迁移 attempt，got %d", attemptB)
 	}
@@ -2806,12 +3186,12 @@ func TestSessionAffinityConfirmedSessionAllFailKeepsOriginalProvider(t *testing.
 	platform := "claude"
 	sessionHash := "session-e"
 
-	attemptA := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false)
+	attemptA := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false, false)
 	relay.confirmSessionProviderBinding(platform, sessionHash, attemptA)
 	relay.finishSessionProviderRequest(platform, sessionHash)
 	original := relay.getSessionBindingSnapshot(platform, sessionHash)
 
-	attemptB := relay.beginSessionProviderRequest(platform, sessionHash, "provider-b", "Provider B", "", 5, 5, false, false)
+	attemptB := relay.beginSessionProviderRequest(platform, sessionHash, "provider-b", "Provider B", "", 5, 5, false, false, false)
 	relay.finishSessionProviderRequest(platform, sessionHash)
 	relay.restoreOrReleaseSessionBinding(platform, sessionHash, original, attemptB)
 
@@ -2826,10 +3206,10 @@ func TestBeginSessionProviderRequestAllowsDifferentProviderDuringActiveMigration
 	platform := "claude"
 	sessionHash := "session-f"
 
-	attemptA := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false)
+	attemptA := relay.beginSessionProviderRequest(platform, sessionHash, "provider-a", "Provider A", "", 5, 5, true, false, false)
 	relay.confirmSessionProviderBinding(platform, sessionHash, attemptA)
 
-	fallbackAttempt := relay.beginSessionProviderRequest(platform, sessionHash, "provider-b", "Provider B", "", 5, 5, false, false)
+	fallbackAttempt := relay.beginSessionProviderRequest(platform, sessionHash, "provider-b", "Provider B", "", 5, 5, false, false, false)
 	if fallbackAttempt <= 0 {
 		t.Fatalf("原 Provider 仍有 in-flight 时应允许后备 provider 迁移，got attempt=%d", fallbackAttempt)
 	}
@@ -2862,7 +3242,7 @@ func TestBeginSessionProviderRequestRejectsFullProviderUnlessOverflowAllowed(t *
 		Confirmed:   true,
 	}
 
-	rejected := relay.beginSessionProviderRequest(platform, "session-new", "provider-a", "Provider A", "", 1, 5, true, false)
+	rejected := relay.beginSessionProviderRequest(platform, "session-new", "provider-a", "Provider A", "", 1, 5, true, false, false)
 	if rejected != -1 {
 		t.Fatalf("full provider must reject new non-overflow binding, got %d", rejected)
 	}
@@ -2870,7 +3250,7 @@ func TestBeginSessionProviderRequestRejectsFullProviderUnlessOverflowAllowed(t *
 		t.Fatalf("rejected binding should not create session state: %#v", binding)
 	}
 
-	accepted := relay.beginSessionProviderRequest(platform, "session-overflow", "provider-a", "Provider A", "", 1, 5, true, true)
+	accepted := relay.beginSessionProviderRequest(platform, "session-overflow", "provider-a", "Provider A", "", 1, 5, true, true, false)
 	if accepted <= 0 {
 		t.Fatalf("overflow fallback should allow full provider, got %d", accepted)
 	}
@@ -2979,9 +3359,63 @@ func TestReorderProviderAttemptsForSessionKeepsExistingBindingFirst(t *testing.T
 		{ID: 3, Name: "C", SessionMaxSessions: 1},
 	}
 
-	ordered := relay.reorderProviderAttemptsForSession(platform, providers, sessionHash, true, relay.providerSessionLoads(platform))
+	ordered, _ := relay.reorderProviderAttemptsForSession(platform, providers, sessionHash, true, "1", relay.providerSessionLoads(platform))
 	if providerRefFromProvider(ordered[0]) != "2" {
 		t.Fatalf("已绑定会话应优先原 provider，got %s", ordered[0].Name)
+	}
+}
+
+func TestBuildProviderAttemptGroupsKeepsBoundProviderBeforeForcedPriority(t *testing.T) {
+	providers := []Provider{
+		{ID: 1, Name: "Bound", Level: 3},
+		{ID: 2, Name: "Forced", Level: 5, ForcedPriority: true},
+		{ID: 3, Name: "Regular", Level: 1},
+	}
+
+	levels, groups := buildProviderAttemptGroups(providers, "1")
+	if len(levels) != 3 || levels[0] != sessionPreferredProviderLevel || levels[1] != -1 || levels[2] != 1 {
+		t.Fatalf("调度层级 = %v，期望已绑定、强制优先、普通供应商", levels)
+	}
+	if groups[levels[0]][0].ID != 1 || groups[levels[1]][0].ID != 2 {
+		t.Fatalf("调度分组异常: %#v", groups)
+	}
+}
+
+func TestOrderProvidersForNewSessionPrioritizesForcedProviderWithinCapacity(t *testing.T) {
+	providers := []Provider{
+		{ID: 1, Name: "Regular", Level: 1, SessionMaxSessions: 2},
+		{ID: 2, Name: "Forced", Level: 5, SessionMaxSessions: 2, ForcedPriority: true},
+	}
+	ordered, requireFirstProviderWithoutSession := orderProvidersForNewSession(providers, "1", map[string]providerSessionLoad{})
+	if providerRefFromProvider(ordered[0]) != "2" {
+		t.Fatalf("强制优先供应商未置顶: %#v", ordered)
+	}
+	if requireFirstProviderWithoutSession {
+		t.Fatal("强制优先排序不应启用首个零会话保护条件")
+	}
+}
+
+func TestOrderProvidersForNewSessionKeepsForcedProviderWithExistingCapacity(t *testing.T) {
+	providers := []Provider{
+		{ID: 1, Name: "Regular", Level: 1, SessionMaxSessions: 2},
+		{ID: 2, Name: "Forced", Level: 5, SessionMaxSessions: 3, ForcedPriority: true},
+	}
+	loads := map[string]providerSessionLoad{"2": {ProviderID: "2", BoundSessions: 1}}
+	ordered, requireFirstProviderWithoutSession := orderProvidersForNewSession(providers, "1", loads)
+	if providerRefFromProvider(ordered[0]) != "2" || requireFirstProviderWithoutSession {
+		t.Fatalf("已有会话但未满载的强制供应商排序异常: order=%v, requireFirst=%v", ordered, requireFirstProviderWithoutSession)
+	}
+}
+
+func TestOrderProvidersForNewSessionSkipsFullForcedProvider(t *testing.T) {
+	providers := []Provider{
+		{ID: 1, Name: "Regular", Level: 1, SessionMaxSessions: 2},
+		{ID: 2, Name: "Forced", Level: 5, SessionMaxSessions: 1, ForcedPriority: true},
+	}
+	loads := map[string]providerSessionLoad{"2": {ProviderID: "2", BoundSessions: 1}}
+	ordered, _ := orderProvidersForNewSession(providers, "1", loads)
+	if providerRefFromProvider(ordered[0]) != "1" {
+		t.Fatalf("满载强制优先供应商不应置顶: %#v", ordered)
 	}
 }
 
@@ -3008,13 +3442,211 @@ func TestReorderProviderAttemptsForSessionFillsInProviderOrder(t *testing.T) {
 		Confirmed:   true,
 	}
 
-	ordered := relay.reorderProviderAttemptsForSession(platform, providers, "session-new", true, relay.providerSessionLoads(platform))
+	ordered, _ := relay.reorderProviderAttemptsForSession(platform, providers, "session-new", true, "1", relay.providerSessionLoads(platform))
 	got := []string{providerRefFromProvider(ordered[0]), providerRefFromProvider(ordered[1]), providerRefFromProvider(ordered[2])}
 	want := []string{"1", "2", "3"}
 	for i := range want {
 		if got[i] != want[i] {
 			t.Fatalf("order = %v, want %v", got, want)
 		}
+	}
+}
+
+func TestReorderProviderAttemptsForSessionPrioritizesFirstProviderWithoutSessionAcrossLevels(t *testing.T) {
+	providers := []Provider{
+		{ID: 2, Name: "Higher Level", Level: 1, SessionMaxSessions: 2},
+		{ID: 1, Name: "First in Home", Level: 2, SessionMaxSessions: 2},
+	}
+	loads := map[string]providerSessionLoad{
+		"2": {ProviderID: "2", BoundSessions: 1},
+	}
+
+	ordered, _ := orderProvidersForNewSession(providers, "1", loads)
+	if providerRefFromProvider(ordered[0]) != "1" {
+		t.Fatalf("首位零会话 provider 未跨 Level 优先，order=%v", []string{providerRefFromProvider(ordered[0]), providerRefFromProvider(ordered[1])})
+	}
+}
+
+func TestReorderProviderAttemptsForSessionPrioritizesFirstProviderWhenAffinityEnabled(t *testing.T) {
+	appSettings := &AppSettingsService{}
+	appSettings.snapshot.Store(AppSettings{SessionAffinityEnabled: map[string]bool{"claude": true}})
+	relay := NewProviderRelayService(nil, nil, nil, nil, appSettings, nil, "")
+	providers := []Provider{
+		{ID: 2, Name: "Higher Level", Level: 1, SessionMaxSessions: 2},
+		{ID: 1, Name: "First in Home", Level: 2, SessionMaxSessions: 2},
+	}
+
+	ordered, _ := relay.reorderProviderAttemptsForSession("claude", providers, "session-new", true, "1", relay.providerSessionLoads("claude"))
+	if providerRefFromProvider(ordered[0]) != "1" {
+		t.Fatalf("真实会话调度入口未优先首位零会话 provider，order=%v", []string{providerRefFromProvider(ordered[0]), providerRefFromProvider(ordered[1])})
+	}
+}
+
+func TestConcurrentNewSessionsOnlyOneClaimsFirstProvider(t *testing.T) {
+	appSettings := &AppSettingsService{}
+	appSettings.snapshot.Store(AppSettings{SessionAffinityEnabled: map[string]bool{"claude": true}})
+	relay := NewProviderRelayService(nil, nil, nil, nil, appSettings, nil, "")
+	providers := []Provider{
+		{ID: 2, Name: "Higher Level", Level: 1, SessionMaxSessions: 5},
+		{ID: 1, Name: "First in Home", Level: 2, SessionMaxSessions: 5},
+	}
+	ready := make(chan struct{}, 2)
+	start := make(chan struct{})
+	selected := make(chan string, 2)
+	var workers sync.WaitGroup
+
+	for index := 0; index < 2; index++ {
+		workers.Add(1)
+		go func(sessionHash string) {
+			defer workers.Done()
+			loads := relay.providerSessionLoads("claude")
+			ordered, requireFirstProviderWithoutSession := relay.reorderProviderAttemptsForSession("claude", providers, sessionHash, true, "1", loads)
+			ready <- struct{}{}
+			<-start
+			for providerIndex, provider := range ordered {
+				attemptID := relay.beginSessionProviderRequest("claude", sessionHash, providerRefFromProvider(provider), provider.Name, "", providerSessionMaxSessions(provider), providerSessionTTLMinutes(provider), true, isProviderSessionOverflowAttempt(provider, loads), requireFirstProviderWithoutSession && providerIndex == 0)
+				if attemptID >= 0 {
+					selected <- providerRefFromProvider(provider)
+					return
+				}
+			}
+		}(fmt.Sprintf("session-%d", index))
+	}
+
+	<-ready
+	<-ready
+	close(start)
+	workers.Wait()
+	close(selected)
+
+	selectionCounts := map[string]int{}
+	for providerID := range selected {
+		selectionCounts[providerID]++
+	}
+	if selectionCounts["1"] != 1 || selectionCounts["2"] != 1 {
+		t.Fatalf("并发新会话 provider 分布 = %v，期望首位和后备各 1", selectionCounts)
+	}
+}
+
+func TestReorderProviderAttemptsForSessionUsesExistingOrderWhenFirstProviderHasSession(t *testing.T) {
+	providers := []Provider{
+		{ID: 2, Name: "Higher Level", Level: 1, SessionMaxSessions: 2},
+		{ID: 1, Name: "First in Home", Level: 2, SessionMaxSessions: 2},
+	}
+	loads := map[string]providerSessionLoad{
+		"1": {ProviderID: "1", BoundSessions: 1},
+	}
+
+	ordered, _ := orderProvidersForNewSession(providers, "1", loads)
+	if providerRefFromProvider(ordered[0]) != "2" {
+		t.Fatalf("首位已有会话时应恢复现有 Level/负载顺序，order=%v", []string{providerRefFromProvider(ordered[0]), providerRefFromProvider(ordered[1])})
+	}
+}
+
+func TestOrderProvidersForNewSessionCountsPendingFirstProviderBinding(t *testing.T) {
+	relay := NewProviderRelayService(nil, nil, nil, nil, nil, nil, "")
+	providers := []Provider{
+		{ID: 2, Name: "Higher Level", Level: 1, SessionMaxSessions: 2},
+		{ID: 1, Name: "First in Home", Level: 2, SessionMaxSessions: 2},
+	}
+	attemptID := relay.beginSessionProviderRequest("claude", "session-pending", "1", "First in Home", "", 2, 30, true, false, false)
+	if attemptID <= 0 {
+		t.Fatalf("创建首位 provider 临时绑定失败，attempt=%d", attemptID)
+	}
+
+	ordered, _ := orderProvidersForNewSession(providers, "1", relay.providerSessionLoads("claude"))
+	if providerRefFromProvider(ordered[0]) != "2" {
+		t.Fatalf("首位 provider 的临时绑定应计入会话，order=%v", []string{providerRefFromProvider(ordered[0]), providerRefFromProvider(ordered[1])})
+	}
+}
+
+func TestReorderGeminiProviderAttemptsForSessionPrioritizesFirstProviderWithoutSessionAcrossLevels(t *testing.T) {
+	providers := []GeminiProvider{
+		{ID: "gemini-2", Name: "Higher Level", Level: 1, SessionMaxSessions: 2},
+		{ID: "gemini-1", Name: "First in Home", Level: 2, SessionMaxSessions: 2},
+	}
+	loads := map[string]providerSessionLoad{
+		"gemini-2": {ProviderID: "gemini-2", BoundSessions: 1},
+	}
+
+	ordered, _ := orderGeminiProvidersForNewSession(providers, "gemini-1", loads)
+	if providerRefFromGeminiProvider(ordered[0]) != "gemini-1" {
+		t.Fatalf("Gemini 首位零会话 provider 未跨 Level 优先，order=%v", []string{providerRefFromGeminiProvider(ordered[0]), providerRefFromGeminiProvider(ordered[1])})
+	}
+}
+
+func TestOrderGeminiProvidersForNewSessionPrioritizesForcedProviderWithinCapacity(t *testing.T) {
+	providers := []GeminiProvider{
+		{ID: "gemini-1", Name: "Regular", Level: 1, SessionMaxSessions: 2},
+		{ID: "gemini-2", Name: "Forced", Level: 5, SessionMaxSessions: 2, ForcedPriority: true},
+	}
+	ordered, requireFirstProviderWithoutSession := orderGeminiProvidersForNewSession(providers, "gemini-1", map[string]providerSessionLoad{})
+	if providerRefFromGeminiProvider(ordered[0]) != "gemini-2" {
+		t.Fatalf("Gemini 强制优先供应商未置顶: %#v", ordered)
+	}
+	if requireFirstProviderWithoutSession {
+		t.Fatal("Gemini 强制优先排序不应启用首个零会话保护条件")
+	}
+}
+
+func TestConcurrentNewGeminiSessionsOnlyOneClaimsFirstProvider(t *testing.T) {
+	appSettings := &AppSettingsService{}
+	appSettings.snapshot.Store(AppSettings{SessionAffinityEnabled: map[string]bool{"gemini": true}})
+	relay := NewProviderRelayService(nil, nil, nil, nil, appSettings, nil, "")
+	providers := []GeminiProvider{
+		{ID: "gemini-2", Name: "Higher Level", Level: 1, SessionMaxSessions: 5},
+		{ID: "gemini-1", Name: "First in Home", Level: 2, SessionMaxSessions: 5},
+	}
+	ready := make(chan struct{}, 2)
+	start := make(chan struct{})
+	selected := make(chan string, 2)
+	var workers sync.WaitGroup
+
+	for index := 0; index < 2; index++ {
+		workers.Add(1)
+		go func(sessionHash string) {
+			defer workers.Done()
+			loads := relay.providerSessionLoads("gemini")
+			ordered, requireFirstProviderWithoutSession := relay.reorderGeminiProviderAttemptsForSession(providers, sessionHash, true, "gemini-1", loads)
+			ready <- struct{}{}
+			<-start
+			for providerIndex, provider := range ordered {
+				attemptID := relay.beginSessionProviderRequest("gemini", sessionHash, providerRefFromGeminiProvider(provider), provider.Name, "", geminiProviderSessionMaxSessions(provider), geminiProviderSessionTTLMinutes(provider), true, isGeminiProviderSessionOverflowAttempt(provider, loads), requireFirstProviderWithoutSession && providerIndex == 0)
+				if attemptID >= 0 {
+					selected <- providerRefFromGeminiProvider(provider)
+					return
+				}
+			}
+		}(fmt.Sprintf("gemini-session-%d", index))
+	}
+
+	<-ready
+	<-ready
+	close(start)
+	workers.Wait()
+	close(selected)
+
+	selectionCounts := map[string]int{}
+	for providerID := range selected {
+		selectionCounts[providerID]++
+	}
+	if selectionCounts["gemini-1"] != 1 || selectionCounts["gemini-2"] != 1 {
+		t.Fatalf("并发 Gemini 新会话 provider 分布 = %v，期望首位和后备各 1", selectionCounts)
+	}
+}
+
+func TestOrderGeminiProvidersForNewSessionUsesExistingOrderWhenFirstProviderHasSession(t *testing.T) {
+	providers := []GeminiProvider{
+		{ID: "gemini-2", Name: "Higher Level", Level: 1, SessionMaxSessions: 2},
+		{ID: "gemini-1", Name: "First in Home", Level: 2, SessionMaxSessions: 2},
+	}
+	loads := map[string]providerSessionLoad{
+		"gemini-1": {ProviderID: "gemini-1", BoundSessions: 1},
+	}
+
+	ordered, _ := orderGeminiProvidersForNewSession(providers, "gemini-1", loads)
+	if providerRefFromGeminiProvider(ordered[0]) != "gemini-2" {
+		t.Fatalf("Gemini 首位已有会话时应恢复现有 Level/负载顺序，order=%v", []string{providerRefFromGeminiProvider(ordered[0]), providerRefFromGeminiProvider(ordered[1])})
 	}
 }
 

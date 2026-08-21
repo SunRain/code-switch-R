@@ -574,7 +574,6 @@
         "debugEmptyBlock": "暂无内容",
         "debugAuthAuto": "未显式配置（按平台默认）",
         "debugAuthEmpty": "未记录",
-        "debugCopyUnavailable": "当前环境不支持复制",
         "debugCopy": "复制调试内容",
         "searchPlaceholder": "搜索模型...",
         "loading": "加载中...",
@@ -879,6 +878,17 @@
         "failed": "应用失败",
         "proxyEnabled": "请先关闭代理",
         "requiresHostedRouting": "当前配置仅支持托管路由，不能直接应用"
+      },
+      "forcedPriority": {
+        "badge": "强制",
+        "enable": "设为强制优先",
+        "cancel": "取消强制优先",
+        "saving": "保存中",
+        "activeHint": "当前供应商为强制优先",
+        "proxyRequired": "请先开启代理",
+        "providerUnavailable": "请先启用供应商",
+        "enabled": "{name} 已设为强制优先",
+        "cancelled": "已取消强制优先"
       },
       "form": {
         "createTitle": "新增供应商",
@@ -1370,7 +1380,10 @@
         "switchReason": "原因：{reason}",
         "switchSuccess": "已切换到 {provider}",
         "switchFailed": "切换失败：{error}",
-        "stickyDisabled": "请先开启会话粘滞"
+        "stickyDisabled": "请先开启会话粘滞",
+        "identitySourceCursor": "Cursor 会话",
+        "identitySourceCodex": "Codex 会话",
+        "identitySourcePromptCache": "缓存键"
       },
       "errors": {
         "loadAppSettingsFailed": "加载应用设置失败",
@@ -1747,7 +1760,6 @@
         "copySuccessFormatted": "已复制 {target} 格式化内容",
         "copyFailed": "复制失败：{error}",
         "copyEmpty": "该条日志暂无可复制内容",
-        "copyUnavailable": "当前环境不支持复制",
         "formatSkippedLarge": "内容较大，已跳过 JSON 格式化与高亮以提升性能。",
         "emptyRequest": "该条日志未记录请求体",
         "emptyResponse": "该条日志未记录返回体",

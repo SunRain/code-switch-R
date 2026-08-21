@@ -573,7 +573,6 @@
         "debugEmptyBlock": "No content",
         "debugAuthAuto": "Not explicitly configured (platform default)",
         "debugAuthEmpty": "Not recorded",
-        "debugCopyUnavailable": "Clipboard is not available in this environment",
         "debugCopy": "Copy debug details",
         "searchPlaceholder": "Search models...",
         "loading": "Loading...",
@@ -878,6 +877,17 @@
         "failed": "Failed to apply",
         "proxyEnabled": "Disable proxy first",
         "requiresHostedRouting": "This configuration only works through hosted routing and cannot be directly applied"
+      },
+      "forcedPriority": {
+        "badge": "Forced",
+        "enable": "Set as forced priority",
+        "cancel": "Cancel forced priority",
+        "saving": "Saving",
+        "activeHint": "This provider has forced priority",
+        "proxyRequired": "Enable the proxy first",
+        "providerUnavailable": "Enable the provider first",
+        "enabled": "{name} is now forced priority",
+        "cancelled": "Forced priority cancelled"
       },
       "form": {
         "createTitle": "Add vendor",
@@ -1369,7 +1379,10 @@
         "switchReason": "Reason: {reason}",
         "switchSuccess": "Switched to {provider}",
         "switchFailed": "Switch failed: {error}",
-        "stickyDisabled": "Enable sticky session first"
+        "stickyDisabled": "Enable sticky session first",
+        "identitySourceCursor": "Cursor conversation",
+        "identitySourceCodex": "Codex session",
+        "identitySourcePromptCache": "Prompt cache key"
       },
       "errors": {
         "loadAppSettingsFailed": "Failed to load application settings",
@@ -1746,7 +1759,6 @@
         "copySuccessFormatted": "Copied formatted {target}",
         "copyFailed": "Copy failed: {error}",
         "copyEmpty": "No payload content to copy",
-        "copyUnavailable": "Clipboard is not available in this environment",
         "formatSkippedLarge": "Payload is large, JSON formatting/highlighting was skipped for performance.",
         "emptyRequest": "No request body recorded for this log",
         "emptyResponse": "No response body recorded for this log",

@@ -66,6 +66,7 @@ type ProviderRelayService struct {
 	sessionAffinityMu               sync.Mutex
 	sessionAffinity                 map[string]*providerSessionBinding
 	sessionRelations                map[string]sessionRelation
+	claudeSessionRootAliases        map[string]claudeSessionRootAlias
 	nextSessionNumber               int64
 	nextSessionAttempt              int64
 	nextSessionAffinityRevision     uint64
@@ -305,7 +306,7 @@ const (
 const (
 	sessionProviderRoutePreferred = "preferred"
 	sessionProviderRouteFallback  = "fallback"
-	sessionPreferredProviderLevel = 0
+	sessionPreferredProviderLevel = -2
 )
 
 const (
@@ -373,12 +374,25 @@ type sessionRelation struct {
 	LastSeen   time.Time
 }
 
-type relaySessionIdentity struct {
-	NodeHash   string
-	ParentHash string
-	RootHash   string
-	Role       string
+type claudeSessionRootAlias struct {
+	RootHash string
+	LastSeen time.Time
 }
+
+type relaySessionIdentity struct {
+	NodeHash       string
+	ParentHash     string
+	RootHash       string
+	Role           string
+	IdentitySource string
+}
+
+const (
+	sessionIdentitySourceCursorConversation = "cursor_conversation"
+	sessionIdentitySourceCodexExplicit      = "codex_explicit"
+	sessionIdentitySourcePromptCacheKey     = "prompt_cache_key"
+	sessionIdentitySourceClaudeHeaders      = "claude_headers"
+)
 
 type providerSessionBinding struct {
 	Platform                 string
@@ -489,6 +503,7 @@ type ProviderConcurrencyRequestDetail struct {
 	RootSessionNumber          int64                                 `json:"rootSessionNumber,omitempty"`
 	ParentSessionNumber        int64                                 `json:"parentSessionNumber,omitempty"`
 	SessionRole                string                                `json:"sessionRole,omitempty"`
+	SessionIdentitySource      string                                `json:"sessionIdentitySource,omitempty"`
 	SessionSwitchable          bool                                  `json:"sessionSwitchable"`
 	SessionManualOverride      bool                                  `json:"sessionManualOverride"`
 	Parameters                 []ProviderConcurrencyRequestParameter `json:"parameters"`
@@ -522,6 +537,7 @@ type providerConcurrencyRequestMeta struct {
 	RootSessionNumber          int64
 	ParentSessionNumber        int64
 	SessionRole                string
+	SessionIdentitySource      string
 	SessionSwitchable          bool
 	SessionManualOverride      bool
 	Parameters                 []ProviderConcurrencyRequestParameter
@@ -530,10 +546,17 @@ type providerConcurrencyRequestMeta struct {
 }
 
 func (prs *ProviderRelayService) decorateSessionConcurrencyMeta(platform string, bodyBytes []byte, headers map[string]string, meta *providerConcurrencyRequestMeta) {
-	if prs == nil || meta == nil || !prs.isSessionAffinityEnabled(platform) {
+	if prs == nil || meta == nil {
 		return
 	}
 	identity := deriveRelaySessionIdentityWithHeaders(platform, bodyBytes, headers)
+	if strings.TrimSpace(platform) == "claude" {
+		identity = prs.canonicalizeClaudeSessionIdentity(bodyBytes, headers, identity)
+	}
+	meta.SessionIdentitySource = strings.TrimSpace(identity.IdentitySource)
+	if !prs.isSessionAffinityEnabled(platform) {
+		return
+	}
 	if identity.NodeHash == "" {
 		return
 	}
@@ -723,6 +746,7 @@ func NewProviderRelayService(providerService *ProviderService, geminiService *Ge
 		sessionProviderPreferences:  make(map[string]*sessionProviderPreferenceState),
 		sessionAffinity:             make(map[string]*providerSessionBinding),
 		sessionRelations:            make(map[string]sessionRelation),
+		claudeSessionRootAliases:    make(map[string]claudeSessionRootAlias),
 		toolSessions:                make(map[string]toolSessionBinding),
 		providerConcurrency:         make(map[string]int),
 		providerConcurrencyRequests: make(map[string]map[string]ProviderConcurrencyRequestDetail),
@@ -1250,6 +1274,7 @@ func (prs *ProviderRelayService) acquireProviderConcurrencySlot(platform string,
 		RootSessionNumber:          meta.RootSessionNumber,
 		ParentSessionNumber:        meta.ParentSessionNumber,
 		SessionRole:                strings.TrimSpace(meta.SessionRole),
+		SessionIdentitySource:      strings.TrimSpace(meta.SessionIdentitySource),
 		SessionSwitchable:          meta.SessionSwitchable,
 		SessionManualOverride:      meta.SessionManualOverride,
 		Parameters:                 cloneProviderConcurrencyRequestParameters(meta.Parameters),
@@ -1534,6 +1559,13 @@ func providerAttemptLevel(provider Provider) int {
 	return level
 }
 
+func providerRuntimeLabel(providerName string, forcedPriority bool) string {
+	if forcedPriority {
+		return providerName + " [强制优先]"
+	}
+	return providerName
+}
+
 func providersAtAttemptLevel(providers []Provider, level int) []Provider {
 	result := make([]Provider, 0, len(providers))
 	for _, provider := range providers {
@@ -1565,6 +1597,8 @@ func buildProviderAttemptGroups(providers []Provider, preferredProviderID string
 		level := providerAttemptLevel(provider)
 		if preferredProviderID != "" && providerRefFromProvider(provider) == preferredProviderID {
 			level = sessionPreferredProviderLevel
+		} else if provider.ForcedPriority {
+			level = -1
 		}
 		levelGroups[level] = append(levelGroups[level], provider)
 	}
@@ -1644,12 +1678,31 @@ func hashRelaySessionField(platform string, path string, value string) string {
 	return shortSHA256Hex(seed)
 }
 
+func firstRelaySessionFieldHash(platform string, bodyBytes []byte, paths ...string) string {
+	for _, path := range paths {
+		if value := relaySessionField(bodyBytes, path); value != "" {
+			return hashRelaySessionField(platform, path, value)
+		}
+	}
+	return ""
+}
+
 func deriveRelaySessionIdentity(platform string, bodyBytes []byte) relaySessionIdentity {
+	return normalizeRelaySessionIdentity(platform, deriveRelaySessionIdentityFromBody(platform, bodyBytes))
+}
+
+func deriveRelaySessionIdentityFromBody(platform string, bodyBytes []byte) relaySessionIdentity {
 	platform = strings.TrimSpace(platform)
 	identity := relaySessionIdentity{Role: "root"}
 	baseHash := ""
 	if platform == "codex" {
 		baseHash = deriveCodexThreadSessionHash(bodyBytes)
+		if codexHasExplicitSessionIdentity(bodyBytes) {
+			identity.IdentitySource = sessionIdentitySourceCodexExplicit
+		} else if promptCacheKey := deriveCodexPromptCacheKey(bodyBytes); promptCacheKey != "" {
+			baseHash = shortSHA256Hex("codex.prompt_cache_key=" + promptCacheKey)
+			identity.IdentitySource = sessionIdentitySourcePromptCacheKey
+		}
 	}
 	if baseHash == "" {
 		baseHash = deriveMetadataRelaySessionHash(bodyBytes)
@@ -1712,13 +1765,58 @@ func deriveRelaySessionIdentity(platform string, bodyBytes []byte) relaySessionI
 	return identity
 }
 
+func normalizeRelaySessionIdentity(platform string, identity relaySessionIdentity) relaySessionIdentity {
+	if strings.TrimSpace(platform) != "codex" {
+		return identity
+	}
+	parentReferencesNode := identity.ParentHash != "" && identity.ParentHash == identity.NodeHash
+	if parentReferencesNode {
+		identity.ParentHash = ""
+	}
+	if !parentReferencesNode && identity.ParentHash == "" && identity.RootHash != "" && identity.RootHash != identity.NodeHash {
+		identity.ParentHash = identity.RootHash
+	}
+	if identity.ParentHash != "" {
+		identity.Role = "child"
+	} else {
+		identity.Role = "root"
+	}
+	return identity
+}
+
 func deriveRelaySessionIdentityWithHeaders(platform string, bodyBytes []byte, headers map[string]string) relaySessionIdentity {
-	identity := deriveRelaySessionIdentity(platform, bodyBytes)
+	if strings.TrimSpace(platform) == "claude" {
+		if identity, ok := deriveClaudeHeaderSessionIdentity(headers); ok {
+			return identity
+		}
+	}
+
+	identity := deriveRelaySessionIdentityFromBody(platform, bodyBytes)
 	if strings.TrimSpace(platform) != "codex" {
 		return identity
 	}
 
+	cursorConversationID := relaySessionField(bodyBytes, "cursorConversationId", "cursor_conversation_id")
+	if headerValue := getHeaderValueCaseInsensitive(headers, "x-cursor-conversation-id"); headerValue != "" {
+		cursorConversationID = headerValue
+	}
+	if cursorConversationID != "" {
+		identity.NodeHash = hashRelaySessionField("codex", "cursor_conversation_id", cursorConversationID)
+		identity.ParentHash = ""
+		identity.RootHash = identity.NodeHash
+		identity.Role = "root"
+		identity.IdentitySource = sessionIdentitySourceCursorConversation
+		return normalizeRelaySessionIdentity(platform, identity)
+	}
+
 	clientMetadata := gjson.GetBytes(bodyBytes, "client_metadata")
+	bodyRootHash := firstRelaySessionFieldHash(
+		"codex",
+		bodyBytes,
+		"root_session_id", "rootSessionId",
+		"root_conversation_id", "rootConversationId",
+		"root_thread_id", "rootThreadId",
+	)
 	turnMetadataRaw := getHeaderValueCaseInsensitive(headers, "x-codex-turn-metadata")
 	if turnMetadataRaw == "" {
 		turnMetadataRaw = firstNonEmptyGJSON(clientMetadata, "x-codex-turn-metadata", "x_codex_turn_metadata")
@@ -1746,6 +1844,9 @@ func deriveRelaySessionIdentityWithHeaders(platform string, bodyBytes []byte, he
 	if directSession := getHeaderValueCaseInsensitive(headers, "x-codex-session-id"); directSession != "" {
 		sessionID = directSession
 	}
+	if threadID != "" || sessionID != "" || parentThreadID != "" || rootThreadID != "" {
+		identity.IdentitySource = sessionIdentitySourceCodexExplicit
+	}
 
 	if threadID != "" {
 		identity.NodeHash = hashRelaySessionField("codex", "thread_id", threadID)
@@ -1753,17 +1854,197 @@ func deriveRelaySessionIdentityWithHeaders(platform string, bodyBytes []byte, he
 		identity.NodeHash = hashRelaySessionField("codex", "session_id", sessionID)
 	}
 	if parentThreadID != "" {
-		identity.ParentHash = hashRelaySessionField("codex", "thread_id", parentThreadID)
-		identity.Role = "child"
+		parentHash := hashRelaySessionField("codex", "thread_id", parentThreadID)
+		if identity.NodeHash == "" {
+			identity.NodeHash = parentHash
+		} else {
+			identity.ParentHash = parentHash
+			identity.Role = "child"
+		}
 	}
 	if rootThreadID != "" {
 		identity.RootHash = hashRelaySessionField("codex", "thread_id", rootThreadID)
+		if identity.NodeHash == "" {
+			identity.NodeHash = identity.RootHash
+		}
+	} else if bodyRootHash != "" {
+		identity.RootHash = bodyRootHash
 	} else if identity.ParentHash != "" {
 		identity.RootHash = identity.ParentHash
 	} else if identity.NodeHash != "" {
 		identity.RootHash = identity.NodeHash
 	}
+	return normalizeRelaySessionIdentity(platform, identity)
+}
+
+func deriveClaudeHeaderSessionIdentity(headers map[string]string) (relaySessionIdentity, bool) {
+	sessionID := getHeaderValueCaseInsensitive(headers, "x-claude-code-session-id")
+	if sessionID == "" {
+		return relaySessionIdentity{}, false
+	}
+
+	rootHash := claudeSessionRootHash(sessionID)
+	if rootHash == "" {
+		return relaySessionIdentity{}, false
+	}
+	identity := relaySessionIdentity{
+		NodeHash:       rootHash,
+		RootHash:       rootHash,
+		Role:           "root",
+		IdentitySource: sessionIdentitySourceClaudeHeaders,
+	}
+	agentID := getHeaderValueCaseInsensitive(headers, "x-claude-code-agent-id")
+	if agentID == "" {
+		return identity, true
+	}
+
+	identity.NodeHash = claudeAgentNodeHash(rootHash, agentID)
+	identity.Role = "child"
+	if parentAgentID := getHeaderValueCaseInsensitive(headers, "x-claude-code-parent-agent-id"); parentAgentID != "" {
+		identity.ParentHash = claudeAgentNodeHash(rootHash, parentAgentID)
+	} else {
+		identity.ParentHash = rootHash
+	}
+	return identity, true
+}
+
+func claudeSessionRootHash(sessionID string) string {
+	return hashRelaySessionField("claude", "session_id", sessionID)
+}
+
+func claudeAgentNodeHash(rootHash string, agentID string) string {
+	rootHash = strings.TrimSpace(rootHash)
+	agentID = strings.TrimSpace(agentID)
+	if rootHash == "" || agentID == "" {
+		return ""
+	}
+	return shortSHA256Hex(rootHash + "|claude.agent_id=" + agentID)
+}
+
+func claudeSessionIDFromRequest(bodyBytes []byte, headers map[string]string) string {
+	if sessionID := getHeaderValueCaseInsensitive(headers, "x-claude-code-session-id"); sessionID != "" {
+		return sessionID
+	}
+	if sessionID := relaySessionField(bodyBytes, "session_id", "sessionId"); sessionID != "" {
+		return sessionID
+	}
+	metadata := gjson.GetBytes(bodyBytes, "metadata")
+	if parsed := parseClaudeMetadataUserID(metadata.Get("user_id").String()); parsed != nil {
+		return strings.TrimSpace(parsed.SessionID)
+	}
+	return ""
+}
+
+func (prs *ProviderRelayService) canonicalizeClaudeSessionIdentity(bodyBytes []byte, headers map[string]string, identity relaySessionIdentity) relaySessionIdentity {
+	if prs == nil || strings.TrimSpace(identity.RootHash) == "" {
+		return identity
+	}
+	sessionID := claudeSessionIDFromRequest(bodyBytes, headers)
+	if sessionID == "" {
+		return identity
+	}
+	aliasKey := claudeSessionRootHash(sessionID)
+	if aliasKey == "" {
+		return identity
+	}
+
+	now := time.Now()
+	prs.sessionAffinityMu.Lock()
+	if prs.claudeSessionRootAliases == nil {
+		prs.claudeSessionRootAliases = make(map[string]claudeSessionRootAlias)
+	}
+	for key, alias := range prs.claudeSessionRootAliases {
+		if alias.RootHash == "" || now.Sub(alias.LastSeen) > time.Duration(defaultSessionAffinityTTLMinutes)*time.Minute {
+			delete(prs.claudeSessionRootAliases, key)
+		}
+	}
+	alias, exists := prs.claudeSessionRootAliases[aliasKey]
+	if !exists || alias.RootHash == "" {
+		alias = claudeSessionRootAlias{RootHash: strings.TrimSpace(identity.RootHash)}
+	}
+	alias.LastSeen = now
+	prs.claudeSessionRootAliases[aliasKey] = alias
+	for len(prs.claudeSessionRootAliases) > sessionAffinityMaxBindings {
+		oldestKey := ""
+		var oldestSeen time.Time
+		for key, item := range prs.claudeSessionRootAliases {
+			if oldestKey == "" || item.LastSeen.Before(oldestSeen) {
+				oldestKey = key
+				oldestSeen = item.LastSeen
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(prs.claudeSessionRootAliases, oldestKey)
+	}
+	canonicalRootHash := alias.RootHash
+	prs.sessionAffinityMu.Unlock()
+
+	if canonicalRootHash == identity.RootHash {
+		return identity
+	}
+	originalRootHash := identity.RootHash
+	identity.RootHash = canonicalRootHash
+	if headerIdentity, ok := deriveClaudeHeaderSessionIdentity(headers); ok {
+		if headerIdentity.Role == "root" {
+			identity.NodeHash = canonicalRootHash
+			identity.ParentHash = ""
+			identity.Role = "root"
+			return identity
+		}
+		if agentID := getHeaderValueCaseInsensitive(headers, "x-claude-code-agent-id"); agentID != "" {
+			identity.NodeHash = claudeAgentNodeHash(canonicalRootHash, agentID)
+			identity.Role = "child"
+			if parentAgentID := getHeaderValueCaseInsensitive(headers, "x-claude-code-parent-agent-id"); parentAgentID != "" {
+				identity.ParentHash = claudeAgentNodeHash(canonicalRootHash, parentAgentID)
+			} else {
+				identity.ParentHash = canonicalRootHash
+			}
+			return identity
+		}
+	}
+	if identity.Role == "root" {
+		identity.NodeHash = canonicalRootHash
+		identity.ParentHash = ""
+		return identity
+	}
+	if identity.ParentHash == originalRootHash {
+		identity.ParentHash = canonicalRootHash
+	}
+	if component := deriveClaudeStickySubagentComponent(bodyBytes); component != "" {
+		identity.NodeHash = shortSHA256Hex(canonicalRootHash + "|claude-subagent=" + component)
+	}
 	return identity
+}
+
+func codexHasExplicitSessionIdentity(bodyBytes []byte) bool {
+	root := gjson.ParseBytes(bodyBytes)
+	for _, candidate := range relayStructuredSessionRoots(root) {
+		if !candidate.Exists() || !candidate.IsObject() {
+			continue
+		}
+		for _, path := range []string{
+			"thread_id", "threadId", "session_id", "sessionId",
+			"conversation_id", "conversationId", "parent_thread_id", "parentThreadId",
+			"root_thread_id", "rootThreadId", "parent_session_id", "parentSessionId",
+			"root_session_id", "rootSessionId", "parent_conversation_id", "parentConversationId",
+			"root_conversation_id", "rootConversationId",
+		} {
+			if strings.TrimSpace(candidate.Get(path).String()) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func deriveCodexPromptCacheKey(bodyBytes []byte) string {
+	root := gjson.ParseBytes(bodyBytes)
+	if !root.Get("input").Exists() {
+		return ""
+	}
+	return strings.TrimSpace(root.Get("prompt_cache_key").String())
 }
 
 func deriveMetadataRelaySessionHash(bodyBytes []byte) string {
@@ -1821,6 +2102,9 @@ func (prs *ProviderRelayService) deriveRelaySessionHash(platform string, bodyByt
 
 func (prs *ProviderRelayService) deriveRelaySessionHashWithHeaders(platform string, bodyBytes []byte, headers map[string]string) string {
 	identity := deriveRelaySessionIdentityWithHeaders(platform, bodyBytes, headers)
+	if strings.TrimSpace(platform) == "claude" {
+		identity = prs.canonicalizeClaudeSessionIdentity(bodyBytes, headers, identity)
+	}
 	if identity.NodeHash != "" {
 		return identity.NodeHash
 	}
@@ -1866,6 +2150,9 @@ func deriveCodexThreadSessionHashFromObject(obj gjson.Result) string {
 	if value := firstNonEmptyGJSON(obj, "thread_id", "threadId"); value != "" {
 		return shortSHA256Hex("codex.thread_id=" + value)
 	}
+	if value := firstNonEmptyGJSON(obj, "conversation_id", "conversationId"); value != "" {
+		return shortSHA256Hex("codex.conversation_id=" + value)
+	}
 	if id := strings.TrimSpace(obj.Get("id").String()); id != "" && codexObjectLooksLikeThreadContext(obj) {
 		return shortSHA256Hex("codex.thread_context.id=" + id)
 	}
@@ -1873,7 +2160,22 @@ func deriveCodexThreadSessionHashFromObject(obj gjson.Result) string {
 		return shortSHA256Hex("codex.session_id=" + value)
 	}
 	if value := firstNonEmptyGJSON(obj, "parent_thread_id", "parentThreadId"); value != "" {
-		return shortSHA256Hex("codex.parent_thread_id=" + value)
+		return hashRelaySessionField("codex", "parent_thread_id", value)
+	}
+	if value := firstNonEmptyGJSON(obj, "parent_conversation_id", "parentConversationId"); value != "" {
+		return shortSHA256Hex("codex.conversation_id=" + value)
+	}
+	if value := firstNonEmptyGJSON(obj, "parent_session_id", "parentSessionId"); value != "" {
+		return shortSHA256Hex("codex.session_id=" + value)
+	}
+	if value := firstNonEmptyGJSON(obj, "root_thread_id", "rootThreadId"); value != "" {
+		return shortSHA256Hex("codex.thread_id=" + value)
+	}
+	if value := firstNonEmptyGJSON(obj, "root_conversation_id", "rootConversationId"); value != "" {
+		return shortSHA256Hex("codex.conversation_id=" + value)
+	}
+	if value := firstNonEmptyGJSON(obj, "root_session_id", "rootSessionId"); value != "" {
+		return shortSHA256Hex("codex.session_id=" + value)
 	}
 	if value := strings.TrimSpace(obj.Get("cwd").String()); value != "" && codexObjectLooksLikeThreadContext(obj) {
 		return shortSHA256Hex("codex.cwd=" + value)
@@ -1888,10 +2190,10 @@ func codexObjectLooksLikeThreadContext(obj gjson.Result) bool {
 	for _, path := range []string{
 		"thread_id",
 		"threadId",
+		"conversation_id",
+		"conversationId",
 		"session_id",
 		"sessionId",
-		"parent_thread_id",
-		"parentThreadId",
 		"cwd",
 		"rollout_path",
 		"rolloutPath",
@@ -2214,6 +2516,9 @@ func (prs *ProviderRelayService) inheritSessionBinding(platform string, sessionH
 		return
 	}
 	parent := prs.sessionAffinity[sessionAffinityStateKey(platform, relation.ParentHash)]
+	if (parent == nil || !parent.Confirmed || parent.ProviderID == "") && platform == "claude" && relation.RootHash != "" && relation.RootHash != relation.ParentHash {
+		parent = prs.sessionAffinity[sessionAffinityStateKey(platform, relation.RootHash)]
+	}
 	if parent == nil || !parent.Confirmed || parent.ProviderID == "" {
 		return
 	}
@@ -2243,6 +2548,9 @@ func (prs *ProviderRelayService) syncInheritedSessionBindingLocked(platform stri
 		return
 	}
 	parent := prs.sessionAffinity[sessionAffinityStateKey(platform, binding.ParentHash)]
+	if (parent == nil || !parent.Confirmed || parent.ProviderID == "") && platform == "claude" && binding.RootHash != "" && binding.RootHash != binding.ParentHash {
+		parent = prs.sessionAffinity[sessionAffinityStateKey(platform, binding.RootHash)]
+	}
 	if parent == nil || !parent.Confirmed || parent.ProviderID == "" {
 		return
 	}
@@ -2454,7 +2762,7 @@ func (prs *ProviderRelayService) getSessionBindingSnapshot(platform string, sess
 	return cloneProviderSessionBinding(binding)
 }
 
-func (prs *ProviderRelayService) beginSessionProviderRequest(platform string, sessionHash string, providerID string, providerName string, userAgent string, maxSessions int, ttlMinutes int, pending bool, allowOverflow bool) int64 {
+func (prs *ProviderRelayService) beginSessionProviderRequest(platform string, sessionHash string, providerID string, providerName string, userAgent string, maxSessions int, ttlMinutes int, pending bool, allowOverflow bool, requireProviderWithoutSession bool) int64 {
 	if prs == nil || strings.TrimSpace(sessionHash) == "" || strings.TrimSpace(providerID) == "" {
 		return -1
 	}
@@ -2495,8 +2803,14 @@ func (prs *ProviderRelayService) beginSessionProviderRequest(platform string, se
 			return -1
 		}
 	}
-	if pending && !allowOverflow && prs.providerBoundSessionCountLocked(platform, providerID, key) >= normalizeSessionMaxSessions(maxSessions) {
-		return -1
+	if pending {
+		boundSessions := prs.providerBoundSessionCountLocked(platform, providerID, key)
+		if requireProviderWithoutSession && boundSessions > 0 {
+			return -1
+		}
+		if !allowOverflow && boundSessions >= normalizeSessionMaxSessions(maxSessions) {
+			return -1
+		}
 	}
 	if binding == nil {
 		prs.nextSessionNumber++
@@ -3056,6 +3370,11 @@ func orderProvidersForSessionAffinity(
 		return providerRefFromProvider(provider), providerSessionMaxSessions(provider)
 	})
 	if len(underCapacity) > 0 {
+		for index, provider := range underCapacity {
+			if provider.ForcedPriority {
+				return append([]Provider{provider}, append(underCapacity[:index], underCapacity[index+1:]...)...)
+			}
+		}
 		return underCapacity
 	}
 	return full
@@ -3131,9 +3450,54 @@ func isProviderSessionOverflowAttempt(provider Provider, loads map[string]provid
 	return load.BoundSessions >= load.MaxSessions
 }
 
-func (prs *ProviderRelayService) reorderProviderAttemptsForSession(platform string, providers []Provider, sessionHash string, canCreateBinding bool, loads map[string]providerSessionLoad) []Provider {
+func prioritizeFirstProviderWithoutSession[T any](
+	providers []T,
+	firstProviderID string,
+	loads map[string]providerSessionLoad,
+	providerID func(T) string,
+) ([]T, bool) {
+	firstProviderID = strings.TrimSpace(firstProviderID)
+	if len(providers) == 0 || firstProviderID == "" || loads[firstProviderID].BoundSessions > 0 {
+		return providers, false
+	}
+	firstIndex := -1
+	for index, provider := range providers {
+		if providerID(provider) == firstProviderID {
+			firstIndex = index
+			break
+		}
+	}
+	if firstIndex < 0 {
+		return providers, false
+	}
+	if firstIndex == 0 {
+		return providers, true
+	}
+	ordered := make([]T, 0, len(providers))
+	ordered = append(ordered, providers[firstIndex])
+	ordered = append(ordered, providers[:firstIndex]...)
+	ordered = append(ordered, providers[firstIndex+1:]...)
+	return ordered, true
+}
+
+func orderProvidersForNewSession(providers []Provider, firstProviderID string, loads map[string]providerSessionLoad) ([]Provider, bool) {
+	for index, provider := range providers {
+		if provider.ForcedPriority {
+			load := providerSessionLoadFor(providerRefFromProvider(provider), providerSessionMaxSessions(provider), loads)
+			if load.BoundSessions < load.MaxSessions {
+				return append([]Provider{provider}, append(providers[:index], providers[index+1:]...)...), false
+			}
+		}
+	}
+	if ordered, prioritized := prioritizeFirstProviderWithoutSession(providers, firstProviderID, loads, providerRefFromProvider); prioritized {
+		return ordered, true
+	}
+	return reorderProvidersWithinHighestSessionLevel(providers, loads), false
+}
+
+func (prs *ProviderRelayService) reorderProviderAttemptsForSession(platform string, providers []Provider, sessionHash string, canCreateBinding bool, firstProviderID string, loads map[string]providerSessionLoad) ([]Provider, bool) {
 	if len(providers) <= 1 || strings.TrimSpace(sessionHash) == "" {
-		return providers
+		return providers, false
 	}
 	if binding := prs.getSessionBindingSnapshot(platform, sessionHash); binding != nil {
 		result := make([]Provider, 0, len(providers))
@@ -3149,16 +3513,16 @@ func (prs *ProviderRelayService) reorderProviderAttemptsForSession(platform stri
 			}
 		}
 		if len(result) == len(providers) {
-			return result
+			return result, false
 		}
 	}
 	if !canCreateBinding {
-		return providers
+		return providers, false
 	}
 	if !prs.isSessionAffinityEnabled(platform) {
-		return orderProvidersForSessionAffinity(providers, loads)
+		return orderProvidersForSessionAffinity(providers, loads), false
 	}
-	return reorderProvidersWithinHighestSessionLevel(providers, loads)
+	return orderProvidersForNewSession(providers, firstProviderID, loads)
 }
 
 func orderGeminiProvidersForSessionAffinity(
@@ -3180,6 +3544,11 @@ func orderGeminiProvidersForSessionAffinity(
 	}
 	sortGeminiProvidersBySessionLoad(full, loads)
 	if len(underCapacity) > 0 {
+		for index, provider := range underCapacity {
+			if provider.ForcedPriority {
+				return append([]GeminiProvider{provider}, append(underCapacity[:index], underCapacity[index+1:]...)...)
+			}
+		}
 		return underCapacity
 	}
 	return full
@@ -3249,9 +3618,24 @@ func reorderGeminiProvidersWithinHighestSessionLevel(providers []GeminiProvider,
 	return append(append(underCapacity, fullCapacity...), rest...)
 }
 
-func (prs *ProviderRelayService) reorderGeminiProviderAttemptsForSession(providers []GeminiProvider, sessionHash string, canCreateBinding bool, loads map[string]providerSessionLoad) []GeminiProvider {
+func orderGeminiProvidersForNewSession(providers []GeminiProvider, firstProviderID string, loads map[string]providerSessionLoad) ([]GeminiProvider, bool) {
+	for index, provider := range providers {
+		if provider.ForcedPriority {
+			load := providerSessionLoadFor(providerRefFromGeminiProvider(provider), geminiProviderSessionMaxSessions(provider), loads)
+			if load.BoundSessions < load.MaxSessions {
+				return append([]GeminiProvider{provider}, append(providers[:index], providers[index+1:]...)...), false
+			}
+		}
+	}
+	if ordered, prioritized := prioritizeFirstProviderWithoutSession(providers, firstProviderID, loads, providerRefFromGeminiProvider); prioritized {
+		return ordered, true
+	}
+	return reorderGeminiProvidersWithinHighestSessionLevel(providers, loads), false
+}
+
+func (prs *ProviderRelayService) reorderGeminiProviderAttemptsForSession(providers []GeminiProvider, sessionHash string, canCreateBinding bool, firstProviderID string, loads map[string]providerSessionLoad) ([]GeminiProvider, bool) {
 	if len(providers) <= 1 || strings.TrimSpace(sessionHash) == "" {
-		return providers
+		return providers, false
 	}
 	if binding := prs.getSessionBindingSnapshot("gemini", sessionHash); binding != nil {
 		result := make([]GeminiProvider, 0, len(providers))
@@ -3267,16 +3651,16 @@ func (prs *ProviderRelayService) reorderGeminiProviderAttemptsForSession(provide
 			}
 		}
 		if len(result) == len(providers) {
-			return result
+			return result, false
 		}
 	}
 	if !canCreateBinding {
-		return providers
+		return providers, false
 	}
 	if !prs.isSessionAffinityEnabled("gemini") {
-		return orderGeminiProvidersForSessionAffinity(providers, loads)
+		return orderGeminiProvidersForSessionAffinity(providers, loads), false
 	}
-	return reorderGeminiProvidersWithinHighestSessionLevel(providers, loads)
+	return orderGeminiProvidersForNewSession(providers, firstProviderID, loads)
 }
 
 func (prs *ProviderRelayService) GetSessionAffinityStatuses(platform string) []ProviderSessionStatus {
@@ -3415,8 +3799,8 @@ func (prs *ProviderRelayService) previewNextProviderFromProviders(platform strin
 	}
 
 	sessionLoads := prs.providerSessionLoads(platform)
-	if options.sessionAffinityEnabled && len(sessionLoads) > 0 {
-		available = reorderProvidersWithinHighestSessionLevel(available, sessionLoads)
+	if options.sessionAffinityEnabled {
+		available, _ = orderProvidersForNewSession(available, providerRefFromProvider(available[0]), sessionLoads)
 		provider := available[0]
 		return trayDefaultProvider(providerRefFromProvider(provider), provider.Name)
 	}
@@ -3456,19 +3840,25 @@ func (prs *ProviderRelayService) previewNextGeminiProvider(providers []GeminiPro
 	}
 
 	sessionLoads := prs.providerSessionLoads("gemini")
-	if options.sessionAffinityEnabled && len(sessionLoads) > 0 {
-		available = reorderGeminiProvidersWithinHighestSessionLevel(available, sessionLoads)
+	if options.sessionAffinityEnabled {
+		available, _ = orderGeminiProvidersForNewSession(available, providerRefFromGeminiProvider(available[0]), sessionLoads)
 		provider := available[0]
 		return trayDefaultProvider(providerRefFromGeminiProvider(provider), provider.Name)
 	}
 
 	highestLevel := available[0].Level
-	if highestLevel <= 0 {
+	if available[0].ForcedPriority {
+		highestLevel = -1
+	}
+	if highestLevel <= 0 && !available[0].ForcedPriority {
 		highestLevel = 1
 	}
 	for _, provider := range available[1:] {
 		level := provider.Level
-		if level <= 0 {
+		if provider.ForcedPriority {
+			level = -1
+		}
+		if level <= 0 && !provider.ForcedPriority {
 			level = 1
 		}
 		if level < highestLevel {
@@ -3478,7 +3868,10 @@ func (prs *ProviderRelayService) previewNextGeminiProvider(providers []GeminiPro
 	providersInLevel := make([]GeminiProvider, 0, len(available))
 	for _, provider := range available {
 		level := provider.Level
-		if level <= 0 {
+		if provider.ForcedPriority {
+			level = -1
+		}
+		if level <= 0 && !provider.ForcedPriority {
 			level = 1
 		}
 		if level == highestLevel {
@@ -3868,17 +4261,26 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 		}
 		fmt.Println()
 
+		query := flattenQuery(c.Request.URL.Query())
+		clientHeaders := cloneHeaders(c.Request.Header)
+		clientUserAgent := strings.TrimSpace(c.GetHeader("User-Agent"))
+		sessionIdentity := deriveRelaySessionIdentityWithHeaders(kind, bodyBytes, clientHeaders)
+		if kind == "claude" {
+			sessionIdentity = prs.canonicalizeClaudeSessionIdentity(bodyBytes, clientHeaders, sessionIdentity)
+		}
+		isClaudeSubagentRequest := kind == "claude" && (requestedModel == claudeManagedSubagentModel ||
+			(sessionIdentity.Role == "child" && sessionIdentity.IdentitySource == sessionIdentitySourceClaudeHeaders))
 		stableSessionHash := ""
 		preferredSessionProvider := sessionProviderPreference{}
 		if kind == "claude" && claudeModelRoutingEnabled {
-			stableSessionHash = deriveMetadataRelaySessionHash(bodyBytes)
-			if stableSessionHash != "" && requestedModel == claudeManagedSubagentModel {
+			stableSessionHash = strings.TrimSpace(sessionIdentity.RootHash)
+			if stableSessionHash != "" && isClaudeSubagentRequest {
 				preferredSessionProvider, _ = prs.sessionProviderPreference(kind, stableSessionHash)
 			}
 		}
 		mainSessionPreferenceGeneration := uint64(0)
 		mainSessionPreferenceSucceeded := false
-		if stableSessionHash != "" && requestedModel != claudeManagedSubagentModel {
+		if stableSessionHash != "" && !isClaudeSubagentRequest {
 			mainSessionPreferenceGeneration = prs.beginSessionProviderPreferenceRequest(kind, stableSessionHash)
 			if mainSessionPreferenceGeneration > 0 {
 				defer func() {
@@ -3892,7 +4294,7 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 				plan.SessionPreferenceHash = stableSessionHash
 				plan.SessionPreferenceGeneration = mainSessionPreferenceGeneration
 			}
-			if requestedModel == claudeManagedSubagentModel && preferredSessionProvider.ProviderID != "" {
+			if isClaudeSubagentRequest && preferredSessionProvider.ProviderID != "" {
 				plan.SessionPreferredProviderID = preferredSessionProvider.ProviderID
 				plan.SessionPreferredProvider = preferredSessionProvider.ProviderName
 				if providerID == preferredSessionProvider.ProviderID {
@@ -3923,15 +4325,10 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 
 		fmt.Printf("[INFO] 共 %d 个 Level 分组：%v\n", len(levels), levels)
 
-		query := flattenQuery(c.Request.URL.Query())
-		clientHeaders := cloneHeaders(c.Request.Header)
-		clientUserAgent := strings.TrimSpace(c.GetHeader("User-Agent"))
-
 		// 获取拉黑功能开关状态
 		blacklistEnabled := prs.blacklistService.ShouldUseFixedMode()
 		roundRobinEnabled := prs.isRoundRobinEnabled()
 		providerConcurrencyLimitEnabled := prs.isProviderConcurrencyLimitEnabled(kind)
-		sessionIdentity := deriveRelaySessionIdentityWithHeaders(kind, bodyBytes, clientHeaders)
 		sessionHash := sessionIdentity.NodeHash
 		if sessionHash == "" {
 			sessionHash = prs.deriveRelaySessionHashWithHeaders(kind, bodyBytes, clientHeaders)
@@ -3977,7 +4374,7 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 					orderedProviders = append(orderedProviders, providersInLevel...)
 				}
 				sessionLoads := prs.providerSessionLoads(kind)
-				orderedProviders = prs.reorderProviderAttemptsForSession(kind, orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, sessionLoads)
+				orderedProviders, requireFirstProviderWithoutSession := prs.reorderProviderAttemptsForSession(kind, orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, providerRefFromProvider(active[0]), sessionLoads)
 				orderedSwitchTargets := providerSwitchTargetsFromProviders(orderedProviders)
 
 				for providerIndex, provider := range orderedProviders {
@@ -3987,7 +4384,11 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 						continue
 					}
 
-					for retryCount := 0; retryCount < maxRetryPerProvider; retryCount++ {
+					providerRetryLimit := maxRetryPerProvider
+					if provider.ForcedPriority {
+						providerRetryLimit = max(1, retryConfig.FailureThreshold)
+					}
+					for retryCount := 0; retryCount < providerRetryLimit; retryCount++ {
 						totalAttempts++
 						if blacklisted, _ := prs.blacklistService.IsBlacklistedByID(kind, providerRefFromProvider(provider), provider.Name); blacklisted {
 							prs.releaseProviderSessions(kind, providerRefFromProvider(provider))
@@ -3996,10 +4397,11 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 						}
 
 						fmt.Printf("[INFO] [会话隔离/拉黑模式] Provider: %s | 重试 %d/%d | Model: %s\n",
-							provider.Name, retryCount+1, maxRetryPerProvider, plan.EffectiveModel)
-						sessionAttemptID = prs.beginSessionProviderRequest(kind, sessionHash, providerRefFromProvider(provider), provider.Name, clientUserAgent, providerSessionMaxSessions(provider), providerSessionTTLMinutes(provider), originalSessionBinding == nil, isProviderSessionOverflowAttempt(provider, sessionLoads))
+							providerRuntimeLabel(provider.Name, provider.ForcedPriority), retryCount+1, providerRetryLimit, plan.EffectiveModel)
+						sessionAttemptID = prs.beginSessionProviderRequest(kind, sessionHash, providerRefFromProvider(provider), provider.Name, clientUserAgent, providerSessionMaxSessions(provider), providerSessionTTLMinutes(provider), originalSessionBinding == nil, isProviderSessionOverflowAttempt(provider, sessionLoads), requireFirstProviderWithoutSession && providerIndex == 0)
 						if sessionAttemptID < 0 {
-							continue
+							fmt.Printf("[INFO] [会话隔离] Provider %s 会话容量不足，跳过并尝试下一个\n", providerRuntimeLabel(provider.Name, provider.ForcedPriority))
+							break
 						}
 						startTime := time.Now()
 						plan = prepareSessionProviderAttempt(provider, plan)
@@ -4060,7 +4462,7 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 						if isProviderConcurrencyLimitError(err) {
 							break
 						}
-						if retryCount < maxRetryPerProvider-1 {
+						if retryCount < providerRetryLimit-1 {
 							time.Sleep(time.Duration(retryWaitSeconds) * time.Second)
 						}
 					}
@@ -4110,7 +4512,11 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 					}
 
 					// 同 Provider 内重试循环
-					for retryCount := 0; retryCount < maxRetryPerProvider; retryCount++ {
+					providerRetryLimit := maxRetryPerProvider
+					if provider.ForcedPriority {
+						providerRetryLimit = max(1, retryConfig.FailureThreshold)
+					}
+					for retryCount := 0; retryCount < providerRetryLimit; retryCount++ {
 						totalAttempts++
 
 						// 再次检查是否已被拉黑（重试过程中可能被拉黑）
@@ -4120,7 +4526,7 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 						}
 
 						fmt.Printf("[INFO] [拉黑模式] Provider: %s (Level %d) | 重试 %d/%d | Model: %s\n",
-							provider.Name, level, retryCount+1, maxRetryPerProvider, plan.EffectiveModel)
+							provider.Name, level, retryCount+1, providerRetryLimit, plan.EffectiveModel)
 
 						startTime := time.Now()
 						plan = prepareSessionProviderAttempt(provider, plan)
@@ -4165,7 +4571,7 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 							return
 						}
 						fmt.Printf("[WARN] ✗ 失败: %s | 重试 %d/%d | 错误: %s | 耗时: %.2fs\n",
-							provider.Name, retryCount+1, maxRetryPerProvider, errorMsg, duration.Seconds())
+							provider.Name, retryCount+1, providerRetryLimit, errorMsg, duration.Seconds())
 
 						// 记录失败次数（可能触发拉黑）
 						if err := prs.recordProviderFailureIfNeeded(kind, providerRefFromProvider(provider), provider.Name, err); err != nil {
@@ -4184,7 +4590,7 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 						if isProviderConcurrencyLimitError(err) {
 							break
 						}
-						if retryCount < maxRetryPerProvider-1 {
+						if retryCount < providerRetryLimit-1 {
 							fmt.Printf("[INFO] ⏳ 等待 %d 秒后重试...\n", retryWaitSeconds)
 							time.Sleep(time.Duration(retryWaitSeconds) * time.Second)
 						}
@@ -4231,7 +4637,7 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 				orderedProviders = append(orderedProviders, providersInLevel...)
 			}
 			sessionLoads := prs.providerSessionLoads(kind)
-			orderedProviders = prs.reorderProviderAttemptsForSession(kind, orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, sessionLoads)
+			orderedProviders, requireFirstProviderWithoutSession := prs.reorderProviderAttemptsForSession(kind, orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, providerRefFromProvider(active[0]), sessionLoads)
 
 			var lastError error
 			var lastProvider string
@@ -4246,7 +4652,7 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 					continue
 				}
 
-				fmt.Printf("[INFO]   [会话隔离 %d/%d] Provider: %s | Model: %s\n", i+1, len(orderedProviders), provider.Name, plan.EffectiveModel)
+				fmt.Printf("[INFO]   [会话隔离 %d/%d] Provider: %s | Model: %s\n", i+1, len(orderedProviders), providerRuntimeLabel(provider.Name, provider.ForcedPriority), plan.EffectiveModel)
 				sessionAttemptID = prs.beginSessionProviderRequest(
 					kind,
 					sessionHash,
@@ -4257,8 +4663,10 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 					providerSessionTTLMinutes(provider),
 					originalSessionBinding == nil,
 					isProviderSessionOverflowAttempt(provider, sessionLoads),
+					requireFirstProviderWithoutSession && i == 0,
 				)
 				if sessionAttemptID < 0 {
+					fmt.Printf("[INFO] [会话隔离] Provider %s 会话容量不足，跳过并尝试下一个\n", providerRuntimeLabel(provider.Name, provider.ForcedPriority))
 					continue
 				}
 
@@ -4584,7 +4992,7 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 		Endpoint:                   endpoint,
 		IsStream:                   isStream,
 	}
-	prs.decorateSessionConcurrencyMeta(kind, bodyBytes, clientHeaders, &requestMeta)
+	prs.decorateSessionConcurrencyMeta(kind, sessionIdentityBodyBytes(plan, bodyBytes), clientHeaders, &requestMeta)
 	updateProviderSlotParameters, releaseProviderSlot, acquiredProviderSlot := prs.acquireProviderConcurrencySlot(kind, providerRefFromProvider(provider), providerConcurrencyLimit(provider), providerConcurrencyLimitEnabled, requestMeta)
 	if !acquiredProviderSlot {
 		return false, errProviderConcurrencyLimit
@@ -4636,6 +5044,7 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 		SessionPreferredProviderID: strings.TrimSpace(plan.SessionPreferredProviderID),
 		SessionPreferredProvider:   strings.TrimSpace(plan.SessionPreferredProvider),
 		SessionProviderRoute:       strings.TrimSpace(plan.SessionProviderRoute),
+		SessionIdentitySource:      strings.TrimSpace(requestMeta.SessionIdentitySource),
 		ReasoningEffort:            plan.Reasoning.Effort,
 		ReasoningEffortSource:      plan.Reasoning.Source,
 		UserAgent:                  requestUserAgent,
@@ -4702,7 +5111,7 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 		err := GlobalDBQueueLogs.ExecBatchCtx(ctx, `
 				INSERT INTO request_log (
 						platform, model, requested_model, mapped_model, model_mapping_pattern, model_mapping_target, model_override, model_route_captured,
-						session_preferred_provider_id, session_preferred_provider, session_provider_route,
+						session_preferred_provider_id, session_preferred_provider, session_provider_route, session_identity_source,
 					response_model, provider_id, provider, http_code, request_outcome, outcome_reason, error_message, error_source,
 					reasoning_effort, user_agent,
 					input_tokens, output_tokens, cache_create_tokens, ephemeral_5m_tokens, ephemeral_1h_tokens, cache_read_tokens,
@@ -4716,7 +5125,7 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 					provider_per_call_unified_set, provider_per_call_input_set, provider_per_call_output_set,
 					request_body, response_body, request_body_truncated, response_body_truncated, payload_bytes, payload_captured,
 					reasoning_effort_source, data_source, dedup_core
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`,
 			requestLog.Platform,
 			requestLog.Model,
@@ -4729,6 +5138,7 @@ func (prs *ProviderRelayService) forwardRequestWithPlan(
 			requestLog.SessionPreferredProviderID,
 			requestLog.SessionPreferredProvider,
 			requestLog.SessionProviderRoute,
+			requestLog.SessionIdentitySource,
 			requestLog.ResponseModel,
 			requestLog.ProviderID,
 			requestLog.Provider,
@@ -6143,6 +6553,7 @@ func ensureRequestLogTableWithDB(db *sql.DB) error {
 		session_preferred_provider_id TEXT DEFAULT '',
 		session_preferred_provider TEXT DEFAULT '',
 		session_provider_route TEXT DEFAULT '',
+		session_identity_source TEXT DEFAULT '',
 		response_model TEXT DEFAULT '',
 		reasoning_effort TEXT DEFAULT '',
 		reasoning_effort_source TEXT DEFAULT '',
@@ -6325,6 +6736,9 @@ func ensureRequestLogTableWithDB(db *sql.DB) error {
 		return err
 	}
 	if err := ensureRequestLogColumn(db, "session_provider_route", "TEXT DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureRequestLogColumn(db, "session_identity_source", "TEXT DEFAULT ''"); err != nil {
 		return err
 	}
 	if err := ensureRequestLogColumn(db, "response_model", "TEXT DEFAULT ''"); err != nil {
@@ -7100,6 +7514,7 @@ type ReqeustLog struct {
 	SessionPreferredProviderID string  `json:"session_preferred_provider_id,omitempty"`
 	SessionPreferredProvider   string  `json:"session_preferred_provider,omitempty"`
 	SessionProviderRoute       string  `json:"session_provider_route,omitempty"`
+	SessionIdentitySource      string  `json:"session_identity_source,omitempty"`
 	ResponseModel              string  `json:"response_model,omitempty"`
 	ReasoningEffort            string  `json:"reasoning_effort,omitempty"`
 	ReasoningEffortSource      string  `json:"reasoning_effort_source,omitempty"`
@@ -7638,6 +8053,13 @@ type providerRequestPlan struct {
 	PromptCacheKey              string
 	ContinuationSessionKey      string
 	PreviousResponseID          string
+}
+
+func sessionIdentityBodyBytes(plan providerRequestPlan, fallback []byte) []byte {
+	if len(plan.OriginalBodyBytes) > 0 {
+		return plan.OriginalBodyBytes
+	}
+	return fallback
 }
 
 type providerRequestReasoningMetadata struct {
@@ -9305,7 +9727,14 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 		// 2. 按 Level 分组
 		levelGroups := make(map[int][]GeminiProvider)
 		for _, p := range activeProviders {
-			levelGroups[p.Level] = append(levelGroups[p.Level], p)
+			level := p.Level
+			if p.ForcedPriority {
+				level = -1
+			}
+			if level <= 0 && !p.ForcedPriority {
+				level = 1
+			}
+			levelGroups[level] = append(levelGroups[level], p)
 		}
 
 		// 获取排序后的 Level 列表
@@ -9397,7 +9826,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 					orderedProviders = append(orderedProviders, providersInLevel...)
 				}
 				sessionLoads := prs.providerSessionLoads("gemini")
-				orderedProviders = prs.reorderGeminiProviderAttemptsForSession(orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, sessionLoads)
+				orderedProviders, requireFirstProviderWithoutSession := prs.reorderGeminiProviderAttemptsForSession(orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, providerRefFromGeminiProvider(activeProviders[0]), sessionLoads)
 				orderedSwitchTargets := providerSwitchTargetsFromGeminiProviders(orderedProviders)
 
 				for providerIndex, provider := range orderedProviders {
@@ -9414,7 +9843,11 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 					}
 					applyGeminiRequestLogReasoning(requestLog, bodyBytes, currentBodyBytes, provider.RequestBodyOverrides)
 
-					for retryCount := 0; retryCount < maxRetryPerProvider; retryCount++ {
+					providerRetryLimit := maxRetryPerProvider
+					if provider.ForcedPriority {
+						providerRetryLimit = max(1, retryConfig.FailureThreshold)
+					}
+					for retryCount := 0; retryCount < providerRetryLimit; retryCount++ {
 						totalAttempts++
 						if blacklisted, _ := prs.blacklistService.IsBlacklistedByID("gemini", providerRefFromGeminiProvider(provider), provider.Name); blacklisted {
 							prs.releaseProviderSessions("gemini", providerRefFromGeminiProvider(provider))
@@ -9423,10 +9856,11 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 						}
 
 						fmt.Printf("[Gemini] [会话隔离/拉黑模式] Provider: %s | 重试 %d/%d\n",
-							provider.Name, retryCount+1, maxRetryPerProvider)
-						sessionAttemptID = prs.beginSessionProviderRequest("gemini", sessionHash, providerRefFromGeminiProvider(provider), provider.Name, clientUserAgent, geminiProviderSessionMaxSessions(provider), geminiProviderSessionTTLMinutes(provider), originalSessionBinding == nil, isGeminiProviderSessionOverflowAttempt(provider, sessionLoads))
+							providerRuntimeLabel(provider.Name, provider.ForcedPriority), retryCount+1, providerRetryLimit)
+						sessionAttemptID = prs.beginSessionProviderRequest("gemini", sessionHash, providerRefFromGeminiProvider(provider), provider.Name, clientUserAgent, geminiProviderSessionMaxSessions(provider), geminiProviderSessionTTLMinutes(provider), originalSessionBinding == nil, isGeminiProviderSessionOverflowAttempt(provider, sessionLoads), requireFirstProviderWithoutSession && providerIndex == 0)
 						if sessionAttemptID < 0 {
-							continue
+							fmt.Printf("[Gemini] [会话隔离] Provider %s 会话容量不足，跳过并尝试下一个\n", providerRuntimeLabel(provider.Name, provider.ForcedPriority))
+							break
 						}
 						geminiAttempts++
 						ok, err, responseWritten := prs.forwardGeminiRequest(c, &provider, endpoint, bodyBytes, currentBodyBytes, isStream, requestLog, pricingSnapshot, providerConcurrencyLimitEnabled)
@@ -9468,7 +9902,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 						if isProviderConcurrencyLimitError(err) {
 							break
 						}
-						if retryCount < maxRetryPerProvider-1 {
+						if retryCount < providerRetryLimit-1 {
 							time.Sleep(time.Duration(retryWaitSeconds) * time.Second)
 						}
 					}
@@ -9528,7 +9962,11 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 					applyGeminiRequestLogReasoning(requestLog, bodyBytes, currentBodyBytes, provider.RequestBodyOverrides)
 
 					// 同 Provider 内重试循环
-					for retryCount := 0; retryCount < maxRetryPerProvider; retryCount++ {
+					providerRetryLimit := maxRetryPerProvider
+					if provider.ForcedPriority {
+						providerRetryLimit = max(1, retryConfig.FailureThreshold)
+					}
+					for retryCount := 0; retryCount < providerRetryLimit; retryCount++ {
 						totalAttempts++
 
 						// 再次检查是否已被拉黑（重试过程中可能被拉黑）
@@ -9538,7 +9976,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 						}
 
 						fmt.Printf("[Gemini] [拉黑模式] Provider: %s (Level %d) | 重试 %d/%d\n",
-							provider.Name, level, retryCount+1, maxRetryPerProvider)
+							provider.Name, level, retryCount+1, providerRetryLimit)
 
 						geminiAttempts++
 						ok, err, responseWritten := prs.forwardGeminiRequest(c, &provider, endpoint, bodyBytes, currentBodyBytes, isStream, requestLog, pricingSnapshot, providerConcurrencyLimitEnabled)
@@ -9570,7 +10008,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 						lastProvider = provider.Name
 
 						fmt.Printf("[Gemini] ✗ 失败: %s | 重试 %d/%d | 错误: %s\n",
-							provider.Name, retryCount+1, maxRetryPerProvider, errorMsg)
+							provider.Name, retryCount+1, providerRetryLimit, errorMsg)
 
 						// 记录失败次数（可能触发拉黑）
 						_ = prs.recordProviderFailureIfNeeded("gemini", providerRefFromGeminiProvider(provider), provider.Name, err)
@@ -9587,7 +10025,7 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 						if isProviderConcurrencyLimitError(err) {
 							break
 						}
-						if retryCount < maxRetryPerProvider-1 {
+						if retryCount < providerRetryLimit-1 {
 							fmt.Printf("[Gemini] ⏳ 等待 %d 秒后重试...\n", retryWaitSeconds)
 							time.Sleep(time.Duration(retryWaitSeconds) * time.Second)
 						}
@@ -9638,11 +10076,11 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 				orderedProviders = append(orderedProviders, providersInLevel...)
 			}
 			sessionLoads := prs.providerSessionLoads("gemini")
-			orderedProviders = prs.reorderGeminiProviderAttemptsForSession(orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, sessionLoads)
+			orderedProviders, requireFirstProviderWithoutSession := prs.reorderGeminiProviderAttemptsForSession(orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, providerRefFromGeminiProvider(activeProviders[0]), sessionLoads)
 
 			var lastError error
 			for idx, provider := range orderedProviders {
-				fmt.Printf("[Gemini] [会话隔离 %d/%d] Provider: %s\n", idx+1, len(orderedProviders), provider.Name)
+				fmt.Printf("[Gemini] [会话隔离 %d/%d] Provider: %s\n", idx+1, len(orderedProviders), providerRuntimeLabel(provider.Name, provider.ForcedPriority))
 				requestLog.ProviderID = providerRefFromGeminiProvider(provider)
 				requestLog.Provider = provider.Name
 				requestLog.Model = provider.Model
@@ -9664,8 +10102,10 @@ func (prs *ProviderRelayService) geminiProxyHandler(apiVersion string) gin.Handl
 					geminiProviderSessionTTLMinutes(provider),
 					originalSessionBinding == nil,
 					isGeminiProviderSessionOverflowAttempt(provider, sessionLoads),
+					requireFirstProviderWithoutSession && idx == 0,
 				)
 				if sessionAttemptID < 0 {
+					fmt.Printf("[Gemini] [会话隔离] Provider %s 会话容量不足，跳过并尝试下一个\n", providerRuntimeLabel(provider.Name, provider.ForcedPriority))
 					continue
 				}
 				geminiAttempts++
@@ -10246,8 +10686,14 @@ func (prs *ProviderRelayService) customCliProxyHandler() gin.HandlerFunc {
 		levelGroups := make(map[int][]Provider)
 		for _, provider := range active {
 			level := provider.Level
+			if provider.ForcedPriority {
+				level = -1
+			}
 			if level <= 0 {
 				level = 1
+				if provider.ForcedPriority {
+					level = -1
+				}
 			}
 			levelGroups[level] = append(levelGroups[level], provider)
 		}
@@ -10308,7 +10754,7 @@ func (prs *ProviderRelayService) customCliProxyHandler() gin.HandlerFunc {
 					orderedProviders = append(orderedProviders, providersInLevel...)
 				}
 				sessionLoads := prs.providerSessionLoads(kind)
-				orderedProviders = prs.reorderProviderAttemptsForSession(kind, orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, sessionLoads)
+				orderedProviders, requireFirstProviderWithoutSession := prs.reorderProviderAttemptsForSession(kind, orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, providerRefFromProvider(active[0]), sessionLoads)
 				orderedSwitchTargets := providerSwitchTargetsFromProviders(orderedProviders)
 
 				for providerIndex, provider := range orderedProviders {
@@ -10318,7 +10764,11 @@ func (prs *ProviderRelayService) customCliProxyHandler() gin.HandlerFunc {
 						continue
 					}
 
-					for retryCount := 0; retryCount < maxRetryPerProvider; retryCount++ {
+					providerRetryLimit := maxRetryPerProvider
+					if provider.ForcedPriority {
+						providerRetryLimit = max(1, retryConfig.FailureThreshold)
+					}
+					for retryCount := 0; retryCount < providerRetryLimit; retryCount++ {
 						totalAttempts++
 						if blacklisted, _ := prs.blacklistService.IsBlacklistedByID(kind, providerRefFromProvider(provider), provider.Name); blacklisted {
 							prs.releaseProviderSessions(kind, providerRefFromProvider(provider))
@@ -10327,10 +10777,11 @@ func (prs *ProviderRelayService) customCliProxyHandler() gin.HandlerFunc {
 						}
 
 						fmt.Printf("[CustomCLI][INFO] [会话隔离/拉黑模式] Provider: %s | 重试 %d/%d | Model: %s\n",
-							provider.Name, retryCount+1, maxRetryPerProvider, plan.EffectiveModel)
-						sessionAttemptID = prs.beginSessionProviderRequest(kind, sessionHash, providerRefFromProvider(provider), provider.Name, clientUserAgent, providerSessionMaxSessions(provider), providerSessionTTLMinutes(provider), originalSessionBinding == nil, isProviderSessionOverflowAttempt(provider, sessionLoads))
+							providerRuntimeLabel(provider.Name, provider.ForcedPriority), retryCount+1, providerRetryLimit, plan.EffectiveModel)
+						sessionAttemptID = prs.beginSessionProviderRequest(kind, sessionHash, providerRefFromProvider(provider), provider.Name, clientUserAgent, providerSessionMaxSessions(provider), providerSessionTTLMinutes(provider), originalSessionBinding == nil, isProviderSessionOverflowAttempt(provider, sessionLoads), requireFirstProviderWithoutSession && providerIndex == 0)
 						if sessionAttemptID < 0 {
-							continue
+							fmt.Printf("[CustomCLI][INFO] [会话隔离] Provider %s 会话容量不足，跳过并尝试下一个\n", providerRuntimeLabel(provider.Name, provider.ForcedPriority))
+							break
 						}
 						startTime := time.Now()
 						ok, err := prs.forwardRequestWithPlan(c, kind, provider, plan.EffectiveEndpoint, query, clientHeaders, plan.BodyBytes, isStream, plan.EffectiveModel, requestedModel, plan, providerConcurrencyLimitEnabled)
@@ -10385,7 +10836,7 @@ func (prs *ProviderRelayService) customCliProxyHandler() gin.HandlerFunc {
 						if isProviderConcurrencyLimitError(err) {
 							break
 						}
-						if retryCount < maxRetryPerProvider-1 {
+						if retryCount < providerRetryLimit-1 {
 							time.Sleep(time.Duration(retryWaitSeconds) * time.Second)
 						}
 					}
@@ -10434,7 +10885,11 @@ func (prs *ProviderRelayService) customCliProxyHandler() gin.HandlerFunc {
 					}
 
 					// 同 Provider 内重试循环
-					for retryCount := 0; retryCount < maxRetryPerProvider; retryCount++ {
+					providerRetryLimit := maxRetryPerProvider
+					if provider.ForcedPriority {
+						providerRetryLimit = max(1, retryConfig.FailureThreshold)
+					}
+					for retryCount := 0; retryCount < providerRetryLimit; retryCount++ {
 						totalAttempts++
 
 						// 再次检查是否已被拉黑（重试过程中可能被拉黑）
@@ -10444,7 +10899,7 @@ func (prs *ProviderRelayService) customCliProxyHandler() gin.HandlerFunc {
 						}
 
 						fmt.Printf("[CustomCLI][INFO] [拉黑模式] Provider: %s (Level %d) | 重试 %d/%d | Model: %s\n",
-							provider.Name, level, retryCount+1, maxRetryPerProvider, plan.EffectiveModel)
+							provider.Name, level, retryCount+1, providerRetryLimit, plan.EffectiveModel)
 
 						startTime := time.Now()
 						ok, err := prs.forwardRequestWithPlan(c, kind, provider, plan.EffectiveEndpoint, query, clientHeaders, plan.BodyBytes, isStream, plan.EffectiveModel, requestedModel, plan, providerConcurrencyLimitEnabled)
@@ -10487,7 +10942,7 @@ func (prs *ProviderRelayService) customCliProxyHandler() gin.HandlerFunc {
 							return
 						}
 						fmt.Printf("[CustomCLI][WARN] ✗ 失败: %s | 重试 %d/%d | 错误: %s | 耗时: %.2fs\n",
-							provider.Name, retryCount+1, maxRetryPerProvider, errorMsg, duration.Seconds())
+							provider.Name, retryCount+1, providerRetryLimit, errorMsg, duration.Seconds())
 
 						// 记录失败次数（可能触发拉黑）
 						if err := prs.recordProviderFailureIfNeeded(kind, providerRefFromProvider(provider), provider.Name, err); err != nil {
@@ -10506,7 +10961,7 @@ func (prs *ProviderRelayService) customCliProxyHandler() gin.HandlerFunc {
 						if isProviderConcurrencyLimitError(err) {
 							break
 						}
-						if retryCount < maxRetryPerProvider-1 {
+						if retryCount < providerRetryLimit-1 {
 							fmt.Printf("[CustomCLI][INFO] ⏳ 等待 %d 秒后重试...\n", retryWaitSeconds)
 							time.Sleep(time.Duration(retryWaitSeconds) * time.Second)
 						}
@@ -10553,7 +11008,7 @@ func (prs *ProviderRelayService) customCliProxyHandler() gin.HandlerFunc {
 				orderedProviders = append(orderedProviders, providersInLevel...)
 			}
 			sessionLoads := prs.providerSessionLoads(kind)
-			orderedProviders = prs.reorderProviderAttemptsForSession(kind, orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, sessionLoads)
+			orderedProviders, requireFirstProviderWithoutSession := prs.reorderProviderAttemptsForSession(kind, orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, providerRefFromProvider(active[0]), sessionLoads)
 
 			var lastError error
 			var lastProvider string
@@ -10566,9 +11021,10 @@ func (prs *ProviderRelayService) customCliProxyHandler() gin.HandlerFunc {
 					fmt.Printf("[CustomCLI][ERROR] Provider %s 请求体预处理失败: %v\n", provider.Name, err)
 					continue
 				}
-				fmt.Printf("[CustomCLI][INFO]   [会话隔离 %d/%d] Provider: %s | Model: %s\n", i+1, len(orderedProviders), provider.Name, plan.EffectiveModel)
-				sessionAttemptID = prs.beginSessionProviderRequest(kind, sessionHash, providerRefFromProvider(provider), provider.Name, clientUserAgent, providerSessionMaxSessions(provider), providerSessionTTLMinutes(provider), originalSessionBinding == nil, isProviderSessionOverflowAttempt(provider, sessionLoads))
+				fmt.Printf("[CustomCLI][INFO]   [会话隔离 %d/%d] Provider: %s | Model: %s\n", i+1, len(orderedProviders), providerRuntimeLabel(provider.Name, provider.ForcedPriority), plan.EffectiveModel)
+				sessionAttemptID = prs.beginSessionProviderRequest(kind, sessionHash, providerRefFromProvider(provider), provider.Name, clientUserAgent, providerSessionMaxSessions(provider), providerSessionTTLMinutes(provider), originalSessionBinding == nil, isProviderSessionOverflowAttempt(provider, sessionLoads), requireFirstProviderWithoutSession && i == 0)
 				if sessionAttemptID < 0 {
+					fmt.Printf("[CustomCLI][INFO] [会话隔离] Provider %s 会话容量不足，跳过并尝试下一个\n", providerRuntimeLabel(provider.Name, provider.ForcedPriority))
 					continue
 				}
 				startTime := time.Now()
@@ -10813,8 +11269,14 @@ func (prs *ProviderRelayService) forwardModelsRequest(
 	levelGroups := make(map[int][]Provider)
 	for _, provider := range activeProviders {
 		level := provider.Level
+		if provider.ForcedPriority {
+			level = -1
+		}
 		if level <= 0 {
 			level = 1
+			if provider.ForcedPriority {
+				level = -1
+			}
 		}
 		levelGroups[level] = append(levelGroups[level], provider)
 	}
