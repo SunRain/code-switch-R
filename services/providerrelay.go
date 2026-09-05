@@ -265,8 +265,8 @@ var (
 	requestLogAuthorizationValuePattern    = regexp.MustCompile(`(?i)((?:proxy-)?authorization\s*[:=]\s*)(?:(?:bearer|basic|digest)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
 	requestLogSensitivePlainValuePattern   = regexp.MustCompile(`(?i)((?:api[_-]?key|x-api-key|x-goog-api-key|auth[_-]?token|access[_-]?token|refresh[_-]?token|password|secret)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)`)
 	requestLogSensitiveQueryValuePattern   = regexp.MustCompile(`(?i)((?:api[_-]?key|x-api-key|x-goog-api-key|auth[_-]?token|access[_-]?token)=)[^&\s]+`)
-	requestLogSensitiveKeywordQuickPattern = regexp.MustCompile(`(?i)(api[_-]?key|x-api-key|x-goog-api-key|authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token|password|secret)`)
 	requestLogSessionIDJSONValuePattern    = regexp.MustCompile(`(?i)("(?:id|user_id|userId|session_id|sessionId|conversation_id|conversationId|thread_id|threadId|parent_thread_id|parentThreadId|rollout_path|rolloutPath|tool_call_id|toolCallId|call_id|callId|tool_use_id|toolUseId|previous_response_id|previousResponseId|response_id|responseId)"\s*:\s*)("[^"]*"|-?\d+|true|false|null)`)
+	requestLogSensitiveKeywordQuickPattern = regexp.MustCompile(`(?i)(api[_-]?key|x-api-key|x-goog-api-key|authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token|password|secret)`)
 	requestLogSessionIDQuickPattern        = regexp.MustCompile(`(?i)(user_id|userId|session_id|sessionId|conversation_id|conversationId|thread_id|threadId|parent_thread_id|parentThreadId|rollout_path|rolloutPath|tool_call_id|toolCallId|call_id|callId|tool_use_id|toolUseId|previous_response_id|previousResponseId|response_id|responseId|"id"\s*:)`)
 )
 
@@ -712,6 +712,38 @@ func writeProviderConcurrencyLimitErrorIfAny(c *gin.Context, err error) bool {
 		"details": errProviderConcurrencyLimit.Error(),
 	})
 	return true
+}
+
+type providerAttemptState struct {
+	lastError     error
+	lastProvider  string
+	lastDuration  time.Duration
+	totalAttempts int
+}
+
+func (state *providerAttemptState) beginAttempt() {
+	state.totalAttempts++
+}
+
+func (state *providerAttemptState) recordFailure(provider Provider, duration time.Duration, err error) string {
+	state.lastError = err
+	state.lastProvider = provider.Name
+	state.lastDuration = duration
+	return providerAttemptErrorMessage(err)
+}
+
+func (state *providerAttemptState) writeTerminalError(c *gin.Context) bool {
+	if writeProviderConcurrencyLimitErrorIfAny(c, state.lastError) {
+		return true
+	}
+	return writeLastUpstreamErrorIfAny(c, state.lastError)
+}
+
+func providerAttemptErrorMessage(err error) string {
+	if err == nil {
+		return "未知错误"
+	}
+	return err.Error()
 }
 
 func NewProviderRelayService(providerService *ProviderService, geminiService *GeminiService, blacklistService *BlacklistService, notificationService *NotificationService, appSettings *AppSettingsService, modelPricing *ModelPricingService, addr string) *ProviderRelayService {
@@ -1402,6 +1434,46 @@ func (prs *ProviderRelayService) recordProviderFailureIfNeeded(platform string, 
 		reason = err.Error()
 	}
 	return prs.blacklistService.RecordFailureWithReasonByID(platform, providerID, providerName, reason)
+}
+
+func (prs *ProviderRelayService) recordProviderAttemptSuccess(platform string, provider Provider) {
+	providerID := providerRefFromProvider(provider)
+	if err := prs.blacklistService.RecordSuccessByID(platform, providerID, provider.Name); err != nil {
+		fmt.Printf("[WARN] 清零失败计数失败: %v\n", err)
+	}
+	prs.setLastUsedProvider(platform, providerID, provider.Name)
+}
+
+func (prs *ProviderRelayService) recordProviderAttemptFailure(platform string, provider Provider, err error) {
+	if recordErr := prs.recordProviderFailureIfNeeded(platform, providerRefFromProvider(provider), provider.Name, err); recordErr != nil {
+		fmt.Printf("[ERROR] 记录失败到黑名单失败: %v\n", recordErr)
+	}
+}
+
+func (prs *ProviderRelayService) stopProviderAttemptIfNeeded(
+	platform string,
+	provider Provider,
+	err error,
+	duration time.Duration,
+	responseStartedLogFormat string,
+	restoreSessionBinding func(),
+) bool {
+	responseStarted := errors.Is(err, errResponseStarted)
+	clientAbort := errors.Is(err, errClientAbort)
+	if !responseStarted && !clientAbort {
+		return false
+	}
+	if restoreSessionBinding != nil {
+		restoreSessionBinding()
+	}
+	if clientAbort {
+		logRelayClientAbort("[WARN]", provider.Name, err)
+		return true
+	}
+	fmt.Printf(responseStartedLogFormat, provider.Name, providerAttemptErrorMessage(err), duration.Seconds())
+	prs.recordProviderAttemptFailure(platform, provider, err)
+	prs.releaseProviderSessionsIfBlacklisted(platform, providerRefFromProvider(provider), provider.Name)
+	return true
 }
 
 func sessionAffinityStateKey(platform string, sessionHash string) string {
@@ -4350,6 +4422,10 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 			levels, levelGroups = buildProviderAttemptGroups(active, "")
 		}
 		var sessionAttemptID int64
+		attemptState := providerAttemptState{}
+		restoreSessionAttempt := func() {
+			prs.restoreOrReleaseProviderSessionBinding(kind, sessionHash, originalSessionBinding, sessionAttemptID)
+		}
 
 		// 【拉黑模式】：同 Provider 重试直到被拉黑，然后切换到下一个 Provider
 		// 设计目标：Claude Code 单次请求最多重试 3 次，但拉黑阈值可能是 5
@@ -4364,9 +4440,6 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 			fmt.Printf("[INFO] 转发配置: 每 Provider 最多 %d 次尝试，失败后切换下一个 Provider\n",
 				maxRetryPerProvider)
 
-			var lastError error
-			var lastProvider string
-			totalAttempts := 0
 			if sessionCanBind {
 				orderedProviders := make([]Provider, 0, len(active))
 				for _, level := range levels {
@@ -4389,7 +4462,7 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 						providerRetryLimit = max(1, retryConfig.FailureThreshold)
 					}
 					for retryCount := 0; retryCount < providerRetryLimit; retryCount++ {
-						totalAttempts++
+						attemptState.beginAttempt()
 						if blacklisted, _ := prs.blacklistService.IsBlacklistedByID(kind, providerRefFromProvider(provider), provider.Name); blacklisted {
 							prs.releaseProviderSessions(kind, providerRefFromProvider(provider))
 							fmt.Printf("[INFO] 🚫 Provider %s 已被拉黑，切换到下一个\n", provider.Name)
@@ -4414,51 +4487,30 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 							prs.confirmSessionProviderBinding(kind, sessionHash, sessionAttemptID)
 							fmt.Printf("[INFO] ✓ 会话隔离成功: %s | 重试 %d 次 | 耗时: %.2fs\n",
 								provider.Name, retryCount+1, duration.Seconds())
-							if err := prs.blacklistService.RecordSuccessByID(kind, providerRefFromProvider(provider), provider.Name); err != nil {
-								fmt.Printf("[WARN] 清零失败计数失败: %v\n", err)
-							}
-							prs.setLastUsedProvider(kind, providerRefFromProvider(provider), provider.Name)
+							prs.recordProviderAttemptSuccess(kind, provider)
 							return
 						}
 
-						lastError = err
-						lastProvider = provider.Name
-						errorMsg := "未知错误"
-						if err != nil {
-							errorMsg = err.Error()
-						}
-						if errors.Is(err, errResponseStarted) {
-							prs.restoreOrReleaseProviderSessionBinding(kind, sessionHash, originalSessionBinding, sessionAttemptID)
-							if errors.Is(err, errClientAbort) {
-								logRelayClientAbort("[WARN]", provider.Name, err)
-								return
-							}
-							fmt.Printf("[WARN] ⚠️ 响应已部分写入，无法重试: %s | 错误: %s | 耗时: %.2fs\n",
-								provider.Name, errorMsg, duration.Seconds())
-							if err := prs.recordProviderFailureIfNeeded(kind, providerRefFromProvider(provider), provider.Name, err); err != nil {
-								fmt.Printf("[ERROR] 记录失败到黑名单失败: %v\n", err)
-							}
-							if blacklisted, _ := prs.blacklistService.IsBlacklistedByID(kind, providerRefFromProvider(provider), provider.Name); blacklisted {
-								prs.releaseProviderSessions(kind, providerRefFromProvider(provider))
-							}
+						errorMsg := attemptState.recordFailure(provider, duration, err)
+						if prs.stopProviderAttemptIfNeeded(
+							kind,
+							provider,
+							err,
+							duration,
+							"[WARN] ⚠️ 响应已部分写入，无法重试: %s | 错误: %s | 耗时: %.2fs\n",
+							restoreSessionAttempt,
+						) {
 							return
 						}
-						if errors.Is(err, errClientAbort) {
-							prs.restoreOrReleaseProviderSessionBinding(kind, sessionHash, originalSessionBinding, sessionAttemptID)
-							logRelayClientAbort("[WARN]", provider.Name, err)
-							return
-						}
-						if err := prs.recordProviderFailureIfNeeded(kind, providerRefFromProvider(provider), provider.Name, err); err != nil {
-							fmt.Printf("[ERROR] 记录失败到黑名单失败: %v\n", err)
-						}
+						prs.recordProviderAttemptFailure(kind, provider, err)
 						if blacklisted, _ := prs.blacklistService.IsBlacklistedByID(kind, providerRefFromProvider(provider), provider.Name); blacklisted {
 							prs.releaseProviderSessions(kind, providerRefFromProvider(provider))
 							fmt.Printf("[INFO] 🚫 Provider %s 达到失败阈值，已被拉黑，切换到下一个\n", provider.Name)
 							prs.notifyProviderSwitchAfterProvider(kind, providerRefFromProvider(provider), provider.Name, errorMsg, orderedSwitchTargets, providerIndex)
-							prs.restoreOrReleaseProviderSessionBinding(kind, sessionHash, originalSessionBinding, sessionAttemptID)
+							restoreSessionAttempt()
 							break
 						}
-						prs.restoreOrReleaseProviderSessionBinding(kind, sessionHash, originalSessionBinding, sessionAttemptID)
+						restoreSessionAttempt()
 						if isProviderConcurrencyLimitError(err) {
 							break
 						}
@@ -4468,21 +4520,15 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 					}
 				}
 
-				prs.restoreOrReleaseProviderSessionBinding(kind, sessionHash, originalSessionBinding, sessionAttemptID)
-				if writeProviderConcurrencyLimitErrorIfAny(c, lastError) {
+				restoreSessionAttempt()
+				if attemptState.writeTerminalError(c) {
 					return
 				}
-				if writeLastUpstreamErrorIfAny(c, lastError) {
-					return
-				}
-				errorMsg := "未知错误"
-				if lastError != nil {
-					errorMsg = lastError.Error()
-				}
+				errorMsg := providerAttemptErrorMessage(attemptState.lastError)
 				c.JSON(http.StatusBadGateway, gin.H{
-					"error":         fmt.Sprintf("所有 Provider 都失败或被拉黑，最后尝试: %s - %s", lastProvider, errorMsg),
-					"lastProvider":  lastProvider,
-					"totalAttempts": totalAttempts,
+					"error":         fmt.Sprintf("所有 Provider 都失败或被拉黑，最后尝试: %s - %s", attemptState.lastProvider, errorMsg),
+					"lastProvider":  attemptState.lastProvider,
+					"totalAttempts": attemptState.totalAttempts,
 					"mode":          "blacklist_retry_session_affinity",
 					"hint":          "拉黑模式已开启，每 Provider 单次尝试，失败后切换",
 				})
@@ -4517,7 +4563,7 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 						providerRetryLimit = max(1, retryConfig.FailureThreshold)
 					}
 					for retryCount := 0; retryCount < providerRetryLimit; retryCount++ {
-						totalAttempts++
+						attemptState.beginAttempt()
 
 						// 再次检查是否已被拉黑（重试过程中可能被拉黑）
 						if blacklisted, _ := prs.blacklistService.IsBlacklistedByID(kind, providerRefFromProvider(provider), provider.Name); blacklisted {
@@ -4537,46 +4583,28 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 							markSessionProviderAttemptSucceeded()
 							fmt.Printf("[INFO] ✓ 成功: %s | 重试 %d 次 | 耗时: %.2fs\n",
 								provider.Name, retryCount+1, duration.Seconds())
-							if err := prs.blacklistService.RecordSuccessByID(kind, providerRefFromProvider(provider), provider.Name); err != nil {
-								fmt.Printf("[WARN] 清零失败计数失败: %v\n", err)
-							}
-							prs.setLastUsedProvider(kind, providerRefFromProvider(provider), provider.Name)
+							prs.recordProviderAttemptSuccess(kind, provider)
 							return
 						}
 
 						// 失败处理
-						lastError = err
-						lastProvider = provider.Name
-
-						errorMsg := "未知错误"
-						if err != nil {
-							errorMsg = err.Error()
-						}
-						if errors.Is(err, errResponseStarted) {
-							if errors.Is(err, errClientAbort) {
-								logRelayClientAbort("[WARN]", provider.Name, err)
-								return
-							}
-							fmt.Printf("[WARN] ⚠️ 响应已部分写入，无法重试: %s | 错误: %s | 耗时: %.2fs\n",
-								provider.Name, errorMsg, duration.Seconds())
-							if err := prs.recordProviderFailureIfNeeded(kind, providerRefFromProvider(provider), provider.Name, err); err != nil {
-								fmt.Printf("[ERROR] 记录失败到黑名单失败: %v\n", err)
-							}
-							prs.releaseProviderSessionsIfBlacklisted(kind, providerRefFromProvider(provider), provider.Name)
-							return
-						}
+						errorMsg := attemptState.recordFailure(provider, duration, err)
 						// 客户端中断不计入失败次数，直接返回
-						if errors.Is(err, errClientAbort) {
-							logRelayClientAbort("[WARN]", provider.Name, err)
+						if prs.stopProviderAttemptIfNeeded(
+							kind,
+							provider,
+							err,
+							duration,
+							"[WARN] ⚠️ 响应已部分写入，无法重试: %s | 错误: %s | 耗时: %.2fs\n",
+							nil,
+						) {
 							return
 						}
 						fmt.Printf("[WARN] ✗ 失败: %s | 重试 %d/%d | 错误: %s | 耗时: %.2fs\n",
 							provider.Name, retryCount+1, providerRetryLimit, errorMsg, duration.Seconds())
 
 						// 记录失败次数（可能触发拉黑）
-						if err := prs.recordProviderFailureIfNeeded(kind, providerRefFromProvider(provider), provider.Name, err); err != nil {
-							fmt.Printf("[ERROR] 记录失败到黑名单失败: %v\n", err)
-						}
+						prs.recordProviderAttemptFailure(kind, provider, err)
 						prs.releaseProviderSessionsIfBlacklisted(kind, providerRefFromProvider(provider), provider.Name)
 
 						// 检查是否刚被拉黑
@@ -4599,24 +4627,18 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 			}
 
 			// 所有 Provider 都失败或被拉黑
-			fmt.Printf("[ERROR] 💥 拉黑模式：所有 Provider 都失败或被拉黑（共尝试 %d 次）\n", totalAttempts)
+			fmt.Printf("[ERROR] 💥 拉黑模式：所有 Provider 都失败或被拉黑（共尝试 %d 次）\n", attemptState.totalAttempts)
 
 			// 按用户要求：仅在所有重试/降级都失败后，透传最后一次上游错误
-			if writeProviderConcurrencyLimitErrorIfAny(c, lastError) {
-				return
-			}
-			if writeLastUpstreamErrorIfAny(c, lastError) {
+			if attemptState.writeTerminalError(c) {
 				return
 			}
 
-			errorMsg := "未知错误"
-			if lastError != nil {
-				errorMsg = lastError.Error()
-			}
+			errorMsg := providerAttemptErrorMessage(attemptState.lastError)
 			c.JSON(http.StatusBadGateway, gin.H{
-				"error":         fmt.Sprintf("所有 Provider 都失败或被拉黑，最后尝试: %s - %s", lastProvider, errorMsg),
-				"lastProvider":  lastProvider,
-				"totalAttempts": totalAttempts,
+				"error":         fmt.Sprintf("所有 Provider 都失败或被拉黑，最后尝试: %s - %s", attemptState.lastProvider, errorMsg),
+				"lastProvider":  attemptState.lastProvider,
+				"totalAttempts": attemptState.totalAttempts,
 				"mode":          "blacklist_retry",
 				"hint":          "拉黑模式已开启，每 Provider 单次尝试，失败后切换",
 			})
@@ -4639,13 +4661,8 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 			sessionLoads := prs.providerSessionLoads(kind)
 			orderedProviders, requireFirstProviderWithoutSession := prs.reorderProviderAttemptsForSession(kind, orderedProviders, sessionHash, originalSessionBinding == nil && sessionAffinityEnabled, providerRefFromProvider(active[0]), sessionLoads)
 
-			var lastError error
-			var lastProvider string
-			var lastDuration time.Duration
-			totalAttempts := 0
-
 			for i, provider := range orderedProviders {
-				totalAttempts++
+				attemptState.beginAttempt()
 				plan, err := prs.getProviderRequestPlan(requestPlans, provider, bodyBytes, endpoint, requestedModel)
 				if err != nil {
 					fmt.Printf("[ERROR] Provider %s 请求体预处理失败: %v\n", provider.Name, err)
@@ -4680,78 +4697,43 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 					markSessionProviderAttemptSucceeded()
 					fmt.Printf("[INFO]   ✓ 会话隔离成功: %s | 耗时: %.2fs\n", provider.Name, duration.Seconds())
 					prs.confirmSessionProviderBinding(kind, sessionHash, sessionAttemptID)
-					if err := prs.blacklistService.RecordSuccessByID(kind, providerRefFromProvider(provider), provider.Name); err != nil {
-						fmt.Printf("[WARN] 清零失败计数失败: %v\n", err)
-					}
-					prs.setLastUsedProvider(kind, providerRefFromProvider(provider), provider.Name)
+					prs.recordProviderAttemptSuccess(kind, provider)
 					return
 				}
 
-				lastError = err
-				lastProvider = provider.Name
-				lastDuration = duration
-				errorMsg := "未知错误"
-				if err != nil {
-					errorMsg = err.Error()
-				}
-				if errors.Is(err, errResponseStarted) {
-					prs.restoreOrReleaseProviderSessionBinding(kind, sessionHash, originalSessionBinding, sessionAttemptID)
-					if errors.Is(err, errClientAbort) {
-						logRelayClientAbort("[WARN]", provider.Name, err)
-						return
-					}
-					fmt.Printf("[WARN]   ⚠️ 响应已部分写入，会话隔离停止降级: %s | 错误: %s | 耗时: %.2fs\n",
-						provider.Name, errorMsg, duration.Seconds())
-					if err := prs.recordProviderFailureIfNeeded(kind, providerRefFromProvider(provider), provider.Name, err); err != nil {
-						fmt.Printf("[ERROR] 记录失败到黑名单失败: %v\n", err)
-					}
-					if blacklisted, _ := prs.blacklistService.IsBlacklistedByID(kind, providerRefFromProvider(provider), provider.Name); blacklisted {
-						prs.releaseProviderSessions(kind, providerRefFromProvider(provider))
-					}
-					return
-				}
-				if errors.Is(err, errClientAbort) {
-					prs.restoreOrReleaseProviderSessionBinding(kind, sessionHash, originalSessionBinding, sessionAttemptID)
-					logRelayClientAbort("[WARN]", provider.Name, err)
+				errorMsg := attemptState.recordFailure(provider, duration, err)
+				if prs.stopProviderAttemptIfNeeded(
+					kind,
+					provider,
+					err,
+					duration,
+					"[WARN]   ⚠️ 响应已部分写入，会话隔离停止降级: %s | 错误: %s | 耗时: %.2fs\n",
+					restoreSessionAttempt,
+				) {
 					return
 				}
 				fmt.Printf("[WARN]   ✗ 会话隔离失败: %s | 错误: %s | 耗时: %.2fs\n",
 					provider.Name, errorMsg, duration.Seconds())
-				if !errors.Is(err, errClientAbort) {
-					if err := prs.recordProviderFailureIfNeeded(kind, providerRefFromProvider(provider), provider.Name, err); err != nil {
-						fmt.Printf("[ERROR] 记录失败到黑名单失败: %v\n", err)
-					}
-					if blacklisted, _ := prs.blacklistService.IsBlacklistedByID(kind, providerRefFromProvider(provider), provider.Name); blacklisted {
-						prs.releaseProviderSessions(kind, providerRefFromProvider(provider))
-					}
+				prs.recordProviderAttemptFailure(kind, provider, err)
+				if blacklisted, _ := prs.blacklistService.IsBlacklistedByID(kind, providerRefFromProvider(provider), provider.Name); blacklisted {
+					prs.releaseProviderSessions(kind, providerRefFromProvider(provider))
 				}
-				prs.restoreOrReleaseProviderSessionBinding(kind, sessionHash, originalSessionBinding, sessionAttemptID)
+				restoreSessionAttempt()
 			}
 
-			prs.restoreOrReleaseProviderSessionBinding(kind, sessionHash, originalSessionBinding, sessionAttemptID)
-			if writeProviderConcurrencyLimitErrorIfAny(c, lastError) {
+			restoreSessionAttempt()
+			if attemptState.writeTerminalError(c) {
 				return
 			}
-			if writeLastUpstreamErrorIfAny(c, lastError) {
-				return
-			}
-			errorMsg := "未知错误"
-			if lastError != nil {
-				errorMsg = lastError.Error()
-			}
+			errorMsg := providerAttemptErrorMessage(attemptState.lastError)
 			c.JSON(http.StatusBadGateway, gin.H{
-				"error":          fmt.Sprintf("所有 %d 个 provider 均失败，最后错误: %s", totalAttempts, errorMsg),
-				"last_provider":  lastProvider,
-				"last_duration":  fmt.Sprintf("%.2fs", lastDuration.Seconds()),
-				"total_attempts": totalAttempts,
+				"error":          fmt.Sprintf("所有 %d 个 provider 均失败，最后错误: %s", attemptState.totalAttempts, errorMsg),
+				"last_provider":  attemptState.lastProvider,
+				"last_duration":  fmt.Sprintf("%.2fs", attemptState.lastDuration.Seconds()),
+				"total_attempts": attemptState.totalAttempts,
 			})
 			return
 		}
-
-		var lastError error
-		var lastProvider string
-		var lastDuration time.Duration
-		totalAttempts := 0
 
 		for _, level := range levels {
 			providersInLevel := levelGroups[level]
@@ -4772,7 +4754,7 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 			fmt.Printf("[INFO] === 尝试 Level %d（%d 个 provider）===\n", level, len(providersInLevel))
 
 			for i, provider := range providersInLevel {
-				totalAttempts++
+				attemptState.beginAttempt()
 
 				plan, err := prs.getProviderRequestPlan(requestPlans, provider, bodyBytes, endpoint, requestedModel)
 				if err != nil {
@@ -4793,50 +4775,29 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 					fmt.Printf("[INFO]   ✓ Level %d 成功: %s | 耗时: %.2fs\n", level, provider.Name, duration.Seconds())
 
 					// 成功：清零连续失败计数
-					if err := prs.blacklistService.RecordSuccessByID(kind, providerRefFromProvider(provider), provider.Name); err != nil {
-						fmt.Printf("[WARN] 清零失败计数失败: %v\n", err)
-					}
-
 					// 记录最后使用的供应商
-					prs.setLastUsedProvider(kind, providerRefFromProvider(provider), provider.Name)
+					prs.recordProviderAttemptSuccess(kind, provider)
 
 					return // 成功，立即返回
 				}
 
 				// 失败：记录错误并尝试下一个
-				lastError = err
-				lastProvider = provider.Name
-				lastDuration = duration
-
-				errorMsg := "未知错误"
-				if err != nil {
-					errorMsg = err.Error()
-				}
-				if errors.Is(err, errResponseStarted) {
-					if errors.Is(err, errClientAbort) {
-						logRelayClientAbort("[WARN]", provider.Name, err)
-						return
-					}
-					fmt.Printf("[WARN]   ⚠️ 响应已部分写入，无法降级: %s | 错误: %s | 耗时: %.2fs\n",
-						provider.Name, errorMsg, duration.Seconds())
-					if err := prs.recordProviderFailureIfNeeded(kind, providerRefFromProvider(provider), provider.Name, err); err != nil {
-						fmt.Printf("[ERROR] 记录失败到黑名单失败: %v\n", err)
-					}
-					prs.releaseProviderSessionsIfBlacklisted(kind, providerRefFromProvider(provider), provider.Name)
-					return
-				}
+				errorMsg := attemptState.recordFailure(provider, duration, err)
 				// 客户端中断不计入失败次数
-				if errors.Is(err, errClientAbort) {
-					logRelayClientAbort("[WARN]", provider.Name, err)
+				if prs.stopProviderAttemptIfNeeded(
+					kind,
+					provider,
+					err,
+					duration,
+					"[WARN]   ⚠️ 响应已部分写入，无法降级: %s | 错误: %s | 耗时: %.2fs\n",
+					nil,
+				) {
 					return
-				} else if err := prs.recordProviderFailureIfNeeded(kind, providerRefFromProvider(provider), provider.Name, err); err != nil {
-					fmt.Printf("[ERROR] 记录失败到黑名单失败: %v\n", err)
 				}
+				prs.recordProviderAttemptFailure(kind, provider, err)
 				fmt.Printf("[WARN]   ✗ Level %d 失败: %s | 错误: %s | 耗时: %.2fs\n",
 					level, provider.Name, errorMsg, duration.Seconds())
-				if !errors.Is(err, errClientAbort) {
-					prs.releaseProviderSessionsIfBlacklisted(kind, providerRefFromProvider(provider), provider.Name)
-				}
+				prs.releaseProviderSessionsIfBlacklisted(kind, providerRefFromProvider(provider), provider.Name)
 
 				// 发送切换通知：检查是否有下一个可用的 provider
 				if prs.notificationService != nil {
@@ -4875,25 +4836,19 @@ func (prs *ProviderRelayService) proxyHandler(kind string, endpoint string) gin.
 		}
 
 		// 所有 provider 都失败：优先透传最后一次上游错误，否则返回 502 聚合信息
-		if writeProviderConcurrencyLimitErrorIfAny(c, lastError) {
-			return
-		}
-		if writeLastUpstreamErrorIfAny(c, lastError) {
+		if attemptState.writeTerminalError(c) {
 			return
 		}
 
-		errorMsg := "未知错误"
-		if lastError != nil {
-			errorMsg = lastError.Error()
-		}
+		errorMsg := providerAttemptErrorMessage(attemptState.lastError)
 		fmt.Printf("[ERROR] 所有 %d 个 provider 均失败，最后尝试: %s | 错误: %s\n",
-			totalAttempts, lastProvider, errorMsg)
+			attemptState.totalAttempts, attemptState.lastProvider, errorMsg)
 
 		c.JSON(http.StatusBadGateway, gin.H{
-			"error":          fmt.Sprintf("所有 %d 个 provider 均失败，最后错误: %s", totalAttempts, errorMsg),
-			"last_provider":  lastProvider,
-			"last_duration":  fmt.Sprintf("%.2fs", lastDuration.Seconds()),
-			"total_attempts": totalAttempts,
+			"error":          fmt.Sprintf("所有 %d 个 provider 均失败，最后错误: %s", attemptState.totalAttempts, errorMsg),
+			"last_provider":  attemptState.lastProvider,
+			"last_duration":  fmt.Sprintf("%.2fs", attemptState.lastDuration.Seconds()),
+			"total_attempts": attemptState.totalAttempts,
 		})
 	}
 }
@@ -6312,13 +6267,127 @@ func truncateRequestLogPayload(payload string, maxBytes int) (string, bool) {
 	return clipped, true
 }
 
+func requestLogASCIILower(value byte) byte {
+	if value >= 'A' && value <= 'Z' {
+		return value + ('a' - 'A')
+	}
+	return value
+}
+
+func requestLogPayloadHasASCIIFoldAt(payload string, offset int, keyword string) bool {
+	if len(payload)-offset < len(keyword) {
+		return false
+	}
+	for i := 0; i < len(keyword); i++ {
+		if requestLogASCIILower(payload[offset+i]) != keyword[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func requestLogPayloadMayContainSensitiveKeyword(payload string) bool {
+	for i := 0; i < len(payload); i++ {
+		if payload[i] >= utf8.RuneSelf {
+			// 非 ASCII 输入继续走现有正则，保留 Unicode SimpleFold 语义。
+			return requestLogSensitiveKeywordQuickPattern.MatchString(payload)
+		}
+		switch requestLogASCIILower(payload[i]) {
+		case 'a':
+			if requestLogPayloadHasASCIIFoldAt(payload, i, "apikey") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "api_key") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "api-key") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "authorization") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "authtoken") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "auth_token") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "auth-token") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "accesstoken") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "access_token") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "access-token") {
+				return true
+			}
+		case 'p':
+			if requestLogPayloadHasASCIIFoldAt(payload, i, "password") {
+				return true
+			}
+		case 'r':
+			if requestLogPayloadHasASCIIFoldAt(payload, i, "refreshtoken") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "refresh_token") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "refresh-token") {
+				return true
+			}
+		case 's':
+			if requestLogPayloadHasASCIIFoldAt(payload, i, "secret") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func requestLogPayloadMayContainSessionIdentifier(payload string) bool {
+	for i := 0; i < len(payload); i++ {
+		if payload[i] >= utf8.RuneSelf {
+			// 非 ASCII 输入继续走现有正则，保留 Unicode SimpleFold 语义。
+			return requestLogSessionIDQuickPattern.MatchString(payload)
+		}
+		switch requestLogASCIILower(payload[i]) {
+		case '"':
+			if requestLogPayloadHasASCIIFoldAt(payload, i, `"id"`) {
+				return true
+			}
+		case 'c':
+			if requestLogPayloadHasASCIIFoldAt(payload, i, "conversation_id") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "conversationid") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "call_id") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "callid") {
+				return true
+			}
+		case 'p':
+			if requestLogPayloadHasASCIIFoldAt(payload, i, "parent_thread_id") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "parentthreadid") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "previous_response_id") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "previousresponseid") {
+				return true
+			}
+		case 'r':
+			if requestLogPayloadHasASCIIFoldAt(payload, i, "rollout_path") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "rolloutpath") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "response_id") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "responseid") {
+				return true
+			}
+		case 's':
+			if requestLogPayloadHasASCIIFoldAt(payload, i, "session_id") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "sessionid") {
+				return true
+			}
+		case 't':
+			if requestLogPayloadHasASCIIFoldAt(payload, i, "thread_id") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "threadid") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "tool_call_id") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "toolcallid") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "tool_use_id") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "tooluseid") {
+				return true
+			}
+		case 'u':
+			if requestLogPayloadHasASCIIFoldAt(payload, i, "user_id") ||
+				requestLogPayloadHasASCIIFoldAt(payload, i, "userid") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func sanitizeRequestLogPayload(payload string) string {
 	if strings.TrimSpace(payload) == "" {
 		return payload
 	}
 	payload = redactRequestLogSessionIdentifiers(payload)
 	// 快速短路：多数 payload 不含敏感键，避免每次都跑重正则。
-	if !requestLogSensitiveKeywordQuickPattern.MatchString(payload) {
+	if !requestLogPayloadMayContainSensitiveKeyword(payload) {
 		return payload
 	}
 	sanitized := requestLogSensitiveJSONValuePattern.ReplaceAllString(payload, `${1}"`+requestLogPayloadRedactedValue+`"`)
@@ -6373,16 +6442,15 @@ func classifyRequestErrorSource(err error, reqLog *ReqeustLog) string {
 }
 
 func redactRequestLogSessionIdentifiers(payload string) string {
-	if strings.TrimSpace(payload) == "" || !requestLogSessionIDQuickPattern.MatchString(payload) {
+	if strings.TrimSpace(payload) == "" || !requestLogPayloadMayContainSessionIdentifier(payload) {
 		return payload
 	}
 	return requestLogSessionIDJSONValuePattern.ReplaceAllString(payload, `${1}"`+requestLogPayloadRedactedValue+`"`)
 }
 
 func maybeSanitizeRequestLogPayload(reqLog *ReqeustLog, payload string) string {
-	payload = redactRequestLogSessionIdentifiers(payload)
 	if reqLog == nil || !reqLog.SanitizePayload {
-		return payload
+		return redactRequestLogSessionIdentifiers(payload)
 	}
 	return sanitizeRequestLogPayload(payload)
 }
@@ -6481,11 +6549,14 @@ func prepareRequestLogPayloadForPersistence(reqLog *ReqeustLog) {
 		reqLog.requestBodyBytes = nil
 		return
 	}
-	if len(reqLog.requestBodyBytes) > 0 {
+	requestBodyCaptured := len(reqLog.requestBodyBytes) > 0
+	if requestBodyCaptured {
 		captureRequestLogRequestBody(reqLog, reqLog.requestBodyBytes)
 		reqLog.requestBodyBytes = nil
 	}
-	reqLog.RequestBody = maybeSanitizeRequestLogPayload(reqLog, reqLog.RequestBody)
+	if !requestBodyCaptured {
+		reqLog.RequestBody = maybeSanitizeRequestLogPayload(reqLog, reqLog.RequestBody)
+	}
 	materializeRequestLogResponseBody(reqLog)
 	reqLog.PayloadBytes = int64(len([]byte(reqLog.RequestBody)) + len([]byte(reqLog.ResponseBody)))
 	reqLog.PayloadCaptured = reqLog.RequestBody != "" || reqLog.ResponseBody != "" || reqLog.RequestBodyTruncated || reqLog.ResponseBodyTruncated
@@ -6865,6 +6936,9 @@ func ensureRequestLogTableWithDB(db *sql.DB) error {
 		return err
 	}
 	if err := ensureRequestLogIndex(db, "idx_request_log_platform_provider_id_created_at", "platform, provider_id, created_at"); err != nil {
+		return err
+	}
+	if _, err := db.Exec(requestLogProviderRefsIndexSQL); err != nil {
 		return err
 	}
 	if err := ensureRequestLogIndex(db, "idx_request_log_platform_provider_id_error_read_at", "platform, provider_id, error_read_at, created_at"); err != nil {
